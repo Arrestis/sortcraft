@@ -55,10 +55,19 @@ impl Client {
             .and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()));
         match &r {
             Ok(v) => {
-                let n = v.as_array().map(|a| format!(" ({} items)", a.len())).unwrap_or_default();
-                tx.log(Level::Api, format!("{} GET /api/v3/{path} → 200{n}", self.tag()));
+                let n = v
+                    .as_array()
+                    .map(|a| format!(" ({} items)", a.len()))
+                    .unwrap_or_default();
+                tx.log(
+                    Level::Api,
+                    format!("{} GET /api/v3/{path} -> 200{n}", self.tag()),
+                );
             }
-            Err(e) => tx.log(Level::Error, format!("{} GET /api/v3/{path} failed: {e}", self.tag())),
+            Err(e) => tx.log(
+                Level::Error,
+                format!("{} GET /api/v3/{path} failed: {e}", self.tag()),
+            ),
         }
         r
     }
@@ -76,8 +85,14 @@ impl Client {
                 Ok(serde_json::from_str(&s).unwrap_or(Value::Null))
             });
         match &r {
-            Ok(_) => tx.log(Level::Api, format!("{} {method} /api/v3/{path} → OK", self.tag())),
-            Err(e) => tx.log(Level::Error, format!("{} {method} /api/v3/{path} failed: {e}", self.tag())),
+            Ok(_) => tx.log(
+                Level::Api,
+                format!("{} {method} /api/v3/{path} -> OK", self.tag()),
+            ),
+            Err(e) => tx.log(
+                Level::Error,
+                format!("{} {method} /api/v3/{path} failed: {e}", self.tag()),
+            ),
         }
         r
     }

@@ -4,10 +4,81 @@ use crate::arr::Client;
 use crate::model::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Send a file to the Windows Recycle Bin (default) using the shell file operation API.
+/// On other platforms there is no system Recycle Bin integration, so the file is removed.
+#[cfg(windows)]
+mod recycle {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut c_void,
+        lpsz_progress_title: *const u16,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+    }
+
+    const FO_DELETE: u32 = 0x0003;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+
+    pub fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err("path contains an unexpected null character".into());
+        }
+        wide.push(0);
+        wide.push(0);
+        let mut op = ShFileOpStructW {
+            hwnd: std::ptr::null_mut(),
+            w_func: FO_DELETE,
+            p_from: wide.as_ptr(),
+            p_to: std::ptr::null(),
+            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+            f_any_operations_aborted: 0,
+            h_name_mappings: std::ptr::null_mut(),
+            lpsz_progress_title: std::ptr::null(),
+        };
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        if rc != 0 {
+            return Err(format!("Recycle Bin returned error code 0x{rc:X}"));
+        }
+        if op.f_any_operations_aborted != 0 {
+            return Err("Recycle Bin operation was aborted".into());
+        }
+        if path.exists() {
+            return Err("file still exists after the Recycle Bin operation".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod recycle {
+    use std::path::Path;
+
+    pub fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
 
 fn sha256_file(p: &Path) -> Result<String, String> {
     let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
@@ -53,12 +124,18 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
             return rec;
         }
         if !is_sqlite(&db) {
-            rec.error = Some(format!("{} is not a valid SQLite database file", db.display()));
+            rec.error = Some(format!(
+                "{} is not a valid SQLite database file",
+                db.display()
+            ));
             return rec;
         }
         let stamp = now.format("%Y%m%d_%H%M%S");
         let dest = dir.join(format!("{lname}_{stamp}.db"));
-        tx.log(Level::Info, format!("Copying {} → {}", db.display(), dest.display()));
+        tx.log(
+            Level::Info,
+            format!("Copying {} -> {}", db.display(), dest.display()),
+        );
         let mut last_err = None;
         let mut copied = 0u64;
         for _ in 0..3 {
@@ -88,7 +165,8 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
         }
         rec.path = dest.to_string_lossy().into();
         if !is_sqlite(&dest) {
-            rec.error = Some("Backup is not a valid SQLite database (source may be corrupt)".into());
+            rec.error =
+                Some("Backup is not a valid SQLite database (source may be corrupt)".into());
             return rec;
         }
         match (sha256_file(&db), sha256_file(&dest)) {
@@ -103,9 +181,16 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
                 rec.sha256 = b;
                 rec.verified = header_ok;
                 if !header_ok {
-                    rec.error = Some("Checksum mismatch and backup failed SQLite validation".into());
+                    rec.error =
+                        Some("Checksum mismatch and backup failed SQLite validation".into());
                 } else {
-                    tx.log(Level::Warn, format!("{} database changed while copying; backup header verified", s.name()));
+                    tx.log(
+                        Level::Warn,
+                        format!(
+                            "{} database changed while copying; backup header verified",
+                            s.name()
+                        ),
+                    );
                 }
             }
             (Err(e), _) | (_, Err(e)) => rec.error = Some(format!("Verify failed: {e}")),
@@ -114,10 +199,21 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
     }
     // Fallback: ask the service to make its own backup through the API
     if !cfg.configured(s) {
-        rec.error = Some(format!("{} not found and {} API is not configured", db.display(), s.name()));
+        rec.error = Some(format!(
+            "{} not found and {} API is not configured",
+            db.display(),
+            s.name()
+        ));
         return rec;
     }
-    tx.log(Level::Warn, format!("{} not reachable from this PC — asking {} to create its own backup", db.display(), s.name()));
+    tx.log(
+        Level::Warn,
+        format!(
+            "{} not reachable from this PC — asking {} to create its own backup",
+            db.display(),
+            s.name()
+        ),
+    );
     rec.method = format!("{} built-in backup (API)", s.name());
     let c = Client::new(s, cfg.url(s), cfg.key(s));
     let cmd = match c.command(json!({"name": "Backup"}), tx) {
@@ -143,15 +239,22 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
     }
     match c.get("system/backup", tx) {
         Ok(list) => {
-            let newest = list
-                .as_array()
-                .and_then(|a| a.iter().max_by_key(|b| b["time"].as_str().unwrap_or("").to_string()).cloned());
+            let newest = list.as_array().and_then(|a| {
+                a.iter()
+                    .max_by_key(|b| b["time"].as_str().unwrap_or("").to_string())
+                    .cloned()
+            });
             if let Some(b) = newest {
                 let t = b["time"].as_str().unwrap_or("");
                 let fresh = chrono::DateTime::parse_from_rfc3339(t)
-                    .map(|d| (chrono::Utc::now() - d.with_timezone(&chrono::Utc)).num_minutes() < 10)
+                    .map(|d| {
+                        (chrono::Utc::now() - d.with_timezone(&chrono::Utc)).num_minutes() < 10
+                    })
                     .unwrap_or(false);
-                rec.path = b["path"].as_str().unwrap_or(b["name"].as_str().unwrap_or("")).to_string();
+                rec.path = b["path"]
+                    .as_str()
+                    .unwrap_or(b["name"].as_str().unwrap_or(""))
+                    .to_string();
                 rec.size = b["size"].as_u64().unwrap_or(0);
                 rec.verified = fresh;
                 if !fresh {
@@ -169,14 +272,26 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
 pub fn backup(cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
     let mut out = vec![];
     for s in services {
-        tx.send(Msg::Progress(0.2, format!("Backing up {} database…", s.name())));
+        tx.send(Msg::Progress(
+            0.2,
+            format!("Backing up {} database…", s.name()),
+        ));
         let rec = if demo {
             std::thread::sleep(Duration::from_millis(400));
             BackupRecord {
                 service: s,
                 time: chrono::Local::now(),
-                path: format!("{}\\{}_{}.db", cfg.backup_dir, s.name().to_lowercase(), chrono::Local::now().format("%Y%m%d_%H%M%S")),
-                size: if s == Service::Sonarr { 48_234_496 } else { 31_457_280 },
+                path: format!(
+                    "{}\\{}_{}.db",
+                    cfg.backup_dir,
+                    s.name().to_lowercase(),
+                    chrono::Local::now().format("%Y%m%d_%H%M%S")
+                ),
+                size: if s == Service::Sonarr {
+                    48_234_496
+                } else {
+                    31_457_280
+                },
                 sha256: "3f9a1c0e7b52d4a8".into(),
                 verified: true,
                 method: "File copy (sample data)".into(),
@@ -186,13 +301,46 @@ pub fn backup(cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
             backup_one(&cfg, s, &tx)
         };
         if rec.verified {
-            tx.log(Level::Ok, format!("{} backup verified: {} ({})", s.name(), rec.path, human_size(rec.size)));
-            tx.send(Msg::Audit(AuditEntry::new("Backup DB", s.name(), "", cfg.db(s), &rec.path, "verified", false)));
+            tx.log(
+                Level::Ok,
+                format!(
+                    "{} backup verified: {} ({})",
+                    s.name(),
+                    rec.path,
+                    human_size(rec.size)
+                ),
+            );
+            tx.send(Msg::Audit(
+                AuditEntry::new(
+                    "Backup DB",
+                    s.name(),
+                    "",
+                    cfg.db(s),
+                    &rec.path,
+                    "verified",
+                    false,
+                )
+                .with_details("backup", rec.size, 0, false),
+            ));
         } else {
             let e = rec.error.clone().unwrap_or_default();
             tx.log(Level::Error, format!("{} backup failed: {e}", s.name()));
-            tx.send(Msg::Banner(Level::Error, format!("{} database backup failed: {e}", s.name())));
-            tx.send(Msg::Audit(AuditEntry::new("Backup DB", s.name(), "", cfg.db(s), "", &format!("failed: {e}"), false)));
+            tx.send(Msg::Banner(
+                Level::Error,
+                format!("{} database backup failed: {e}", s.name()),
+            ));
+            tx.send(Msg::Audit(
+                AuditEntry::new(
+                    "Backup DB",
+                    s.name(),
+                    "",
+                    cfg.db(s),
+                    "",
+                    &format!("failed: {e}"),
+                    false,
+                )
+                .with_details("backup", 0, 0, false),
+            ));
         }
         out.push(rec);
     }
@@ -201,11 +349,17 @@ pub fn backup(cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
 }
 
 fn quarantine_dest(qdir: &str, s: Service, file: &str) -> PathBuf {
-    let rel: String = file.replace(':', "").trim_start_matches(['\\', '/']).to_string();
+    let rel: String = file
+        .replace(':', "")
+        .trim_start_matches(['\\', '/'])
+        .to_string();
     let mut dest = PathBuf::from(qdir).join(s.name()).join(rel);
     if dest.exists() {
         let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
-        let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         dest.set_file_name(format!("{stamp}_{name}"));
     }
     dest
@@ -228,12 +382,82 @@ fn move_file(src: &Path, dest: &Path) -> Result<(), String> {
     std::fs::remove_file(src).map_err(|e| format!("copied but could not remove original: {e}"))
 }
 
+/// Update a series/movie folder (and root folder when needed) through the v3 API.
+fn apply_relink(
+    cfg: &Config,
+    s: Service,
+    id: i64,
+    new_path: &str,
+    title: &str,
+    demo: bool,
+    tx: &Tx,
+) -> Result<String, String> {
+    if demo {
+        std::thread::sleep(Duration::from_millis(120));
+        tx.log(
+            Level::Api,
+            format!(
+                "{} PUT /api/v3/{}/{id}?moveFiles=false (sample data, simulated)",
+                s.name(),
+                if s == Service::Sonarr {
+                    "series"
+                } else {
+                    "movie"
+                }
+            ),
+        );
+        return Ok(format!("path -> {new_path} (simulated)"));
+    }
+    if new_path.is_empty() {
+        return Err("no target folder".into());
+    }
+    let c = Client::new(s, cfg.url(s), cfg.key(s));
+    let kind = if s == Service::Sonarr {
+        "series"
+    } else {
+        "movie"
+    };
+    let mut obj: Value = c.get(&format!("{kind}/{id}"), tx)?;
+    let root = Path::new(new_path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    obj["path"] = json!(new_path);
+    if obj.get("rootFolderPath").is_some() && !root.is_empty() {
+        obj["rootFolderPath"] = json!(root);
+    }
+    // make sure the new root folder is known to the service
+    if !root.is_empty() {
+        let roots = c.get("rootfolder", tx).unwrap_or(Value::Null);
+        let known = roots
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .any(|r| path_under(&root, r["path"].as_str().unwrap_or("")))
+            })
+            .unwrap_or(true);
+        if !known {
+            match c.send("POST", "rootfolder", &json!({"path": root}), tx) {
+                Ok(_) => tx.send(Msg::Audit(
+                    AuditEntry::new("Add root folder", s.name(), title, "", &root, "ok", false)
+                        .with_details("relink", 0, 0, false),
+                )),
+                Err(e) => tx.log(
+                    Level::Warn,
+                    format!("Could not add root folder {root}: {e}"),
+                ),
+            }
+        }
+    }
+    c.send("PUT", &format!("{kind}/{id}?moveFiles=false"), &obj, tx)?;
+    Ok(format!("path -> {new_path}"))
+}
+
 /// Apply approved rows. Each entry is (row index, row snapshot).
 pub fn apply(cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
     let total = plan.len().max(1);
     let mut done = 0usize;
     let mut rescans: BTreeSet<(u8, i64, String)> = BTreeSet::new();
-    let client = |s: Service| Client::new(s, cfg.url(s), cfg.key(s));
     let svc_n = |s: Service| if s == Service::Sonarr { 0u8 } else { 1u8 };
 
     // 1. relinks grouped by library item
@@ -241,58 +465,50 @@ pub fn apply(cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
     for (i, r) in &plan {
         if r.action == Action::Relink {
             let p = r.new_item_path.clone().unwrap_or_default();
-            relinks.entry((svc_n(r.service), r.item_id)).or_insert((p, vec![])).1.push(*i);
+            relinks
+                .entry((svc_n(r.service), r.item_id))
+                .or_insert((p, vec![]))
+                .1
+                .push(*i);
         }
     }
     for ((sn, id), (new_path, idx)) in relinks {
-        let s = if sn == 0 { Service::Sonarr } else { Service::Radarr };
-        let title = plan.iter().find(|(i, _)| *i == idx[0]).map(|(_, r)| r.title.clone()).unwrap_or_default();
-        let old = plan.iter().find(|(i, _)| *i == idx[0]).map(|(_, r)| r.item_path.clone()).unwrap_or_default();
-        tx.send(Msg::Progress(done as f32 / total as f32, format!("Relinking {title}")));
-        let res: Result<String, String> = if demo {
-            std::thread::sleep(Duration::from_millis(120));
-            tx.log(Level::Api, format!("{} PUT /api/v3/{}/{id}?moveFiles=false (sample data, simulated)", s.name(), if s == Service::Sonarr { "series" } else { "movie" }));
-            Ok(format!("path → {new_path} (simulated)"))
-        } else if new_path.is_empty() {
-            Err("no target folder".into())
+        let s = if sn == 0 {
+            Service::Sonarr
         } else {
-            let c = client(s);
-            let kind = if s == Service::Sonarr { "series" } else { "movie" };
-            (|| {
-                let mut obj: Value = c.get(&format!("{kind}/{id}"), &tx)?;
-                let root = Path::new(&new_path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                obj["path"] = json!(new_path);
-                if obj.get("rootFolderPath").is_some() && !root.is_empty() {
-                    obj["rootFolderPath"] = json!(root);
-                }
-                // make sure the new root folder is known to the service
-                if !root.is_empty() {
-                    let roots = c.get("rootfolder", &tx).unwrap_or(Value::Null);
-                    let known = roots.as_array().map(|a| a.iter().any(|r| path_under(&root, r["path"].as_str().unwrap_or("")))).unwrap_or(true);
-                    if !known {
-                        match c.send("POST", "rootfolder", &json!({"path": root}), &tx) {
-                            Ok(_) => tx.send(Msg::Audit(AuditEntry::new("Add root folder", s.name(), &title, "", &root, "ok", false))),
-                            Err(e) => tx.log(Level::Warn, format!("Could not add root folder {root}: {e}")),
-                        }
-                    }
-                }
-                c.send("PUT", &format!("{kind}/{id}?moveFiles=false"), &obj, &tx)?;
-                Ok(format!("path → {new_path}"))
-            })()
+            Service::Radarr
         };
+        let title = plan
+            .iter()
+            .find(|(i, _)| *i == idx[0])
+            .map(|(_, r)| r.title.clone())
+            .unwrap_or_default();
+        let old = plan
+            .iter()
+            .find(|(i, _)| *i == idx[0])
+            .map(|(_, r)| r.item_path.clone())
+            .unwrap_or_default();
+        tx.send(Msg::Progress(
+            done as f32 / total as f32,
+            format!("Relinking {title}"),
+        ));
+        let res = apply_relink(&cfg, s, id, &new_path, &title, demo, &tx);
         let ok = res.is_ok();
-        tx.send(Msg::Audit(AuditEntry::new(
-            "Relink",
-            s.name(),
-            &title,
-            &old,
-            &new_path,
-            &match &res {
-                Ok(m) => format!("ok: {m}"),
-                Err(e) => format!("error: {e}"),
-            },
-            false,
-        )));
+        tx.send(Msg::Audit(
+            AuditEntry::new(
+                "Relink",
+                s.name(),
+                &title,
+                &old,
+                &new_path,
+                &match &res {
+                    Ok(m) => format!("ok: {m}"),
+                    Err(e) => format!("error: {e}"),
+                },
+                false,
+            )
+            .with_details("relink", 0, 0, false),
+        ));
         for i in idx {
             tx.send(Msg::ApplyRow(i, res.clone()));
             done += 1;
@@ -310,12 +526,21 @@ pub fn apply(cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
             _ => continue,
         };
         let file = r.target_file().to_string();
-        tx.send(Msg::Progress(done as f32 / total as f32, format!("{op}: {file}")));
+        tx.send(Msg::Progress(
+            done as f32 / total as f32,
+            format!("{op}: {file}"),
+        ));
         let mut to = String::new();
         let res: Result<String, String> = if demo {
             std::thread::sleep(Duration::from_millis(120));
             if op == "Quarantine" {
-                to = quarantine_dest(&cfg.quarantine_dir, r.service, &file).to_string_lossy().into();
+                to = quarantine_dest(&cfg.quarantine_dir, r.service, &file)
+                    .to_string_lossy()
+                    .into();
+            } else if cfg.delete_mode == DeleteMode::RecycleBin {
+                to = "Recycle Bin (sample data)".into();
+            } else {
+                to = "Permanent delete (sample data)".into();
             }
             Ok(format!("{op} (simulated)"))
         } else if !Path::new(&file).is_file() {
@@ -324,25 +549,45 @@ pub fn apply(cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
             let dest = quarantine_dest(&cfg.quarantine_dir, r.service, &file);
             to = dest.to_string_lossy().into();
             move_file(Path::new(&file), &dest).map(|_| format!("moved to {}", dest.display()))
+        } else if cfg.delete_mode == DeleteMode::RecycleBin {
+            to = "Recycle Bin".into();
+            recycle::delete_to_recycle_bin(Path::new(&file))
+                .map(|_| "moved to Recycle Bin".to_string())
         } else {
-            std::fs::remove_file(&file).map(|_| "deleted".to_string()).map_err(|e| e.to_string())
+            to = "Permanently deleted".into();
+            std::fs::remove_file(&file)
+                .map(|_| "deleted".to_string())
+                .map_err(|e| e.to_string())
         };
         match &res {
             Ok(m) => tx.log(Level::Ok, format!("{op} {file}: {m}")),
             Err(e) => tx.log(Level::Error, format!("{op} {file}: {e}")),
         }
-        tx.send(Msg::Audit(AuditEntry::new(
-            op,
-            r.service.name(),
-            &format!("{} {}", r.title, r.detail),
-            &file,
-            &to,
-            &match &res {
-                Ok(m) => format!("ok: {m}"),
-                Err(e) => format!("error: {e}"),
-            },
-            false,
-        )));
+        let category = if op == "Quarantine" {
+            "quarantine"
+        } else {
+            "delete"
+        };
+        let reclaimed = if op == "Delete" && res.is_ok() {
+            r.size
+        } else {
+            0
+        };
+        tx.send(Msg::Audit(
+            AuditEntry::new(
+                op,
+                r.service.name(),
+                &format!("{} {}", r.title, r.detail),
+                &file,
+                &to,
+                &match &res {
+                    Ok(m) => format!("ok: {m}"),
+                    Err(e) => format!("error: {e}"),
+                },
+                false,
+            )
+            .with_details(category, r.size, reclaimed, false),
+        ));
         if res.is_ok() {
             rescans.insert((svc_n(r.service), r.item_id, r.title.clone()));
         }
@@ -351,37 +596,303 @@ pub fn apply(cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
     }
 
     // 3. rescan / refresh
+    trigger_rescans(&cfg, rescans, demo, &tx);
+    tx.send(Msg::Progress(1.0, "Apply finished".into()));
+    tx.send(Msg::ApplyDone);
+}
+
+fn trigger_rescans(cfg: &Config, rescans: BTreeSet<(u8, i64, String)>, demo: bool, tx: &Tx) {
+    let client = |s: Service| Client::new(s, cfg.url(s), cfg.key(s));
     for (sn, id, title) in rescans {
-        let s = if sn == 0 { Service::Sonarr } else { Service::Radarr };
-        let bodies = if s == Service::Sonarr {
-            vec![json!({"name": "RescanSeries", "seriesId": id}), json!({"name": "RefreshSeries", "seriesId": id})]
+        let s = if sn == 0 {
+            Service::Sonarr
         } else {
-            vec![json!({"name": "RescanMovie", "movieId": id}), json!({"name": "RefreshMovie", "movieIds": [id]})]
+            Service::Radarr
+        };
+        let bodies = if s == Service::Sonarr {
+            vec![
+                json!({"name": "RescanSeries", "seriesId": id}),
+                json!({"name": "RefreshSeries", "seriesId": id}),
+            ]
+        } else {
+            vec![
+                json!({"name": "RescanMovie", "movieId": id}),
+                json!({"name": "RefreshMovie", "movieIds": [id]}),
+            ]
         };
         for b in bodies {
             let name = b["name"].as_str().unwrap_or("").to_string();
             let res = if demo {
-                tx.log(Level::Api, format!("{} POST /api/v3/command {{\"name\":\"{name}\"}} (sample data, simulated)", s.name()));
+                tx.log(
+                    Level::Api,
+                    format!(
+                        "{} POST /api/v3/command {{\"name\":\"{name}\"}} (sample data, simulated)",
+                        s.name()
+                    ),
+                );
                 Ok(Value::Null)
             } else {
                 client(s).command(b, &tx)
             };
-            tx.send(Msg::Audit(AuditEntry::new(
-                &format!("API {name}"),
-                s.name(),
-                &title,
-                "",
-                "",
+            if let Ok(_) = &res {
+                tx.log(Level::Ok, format!("{} {name} queued for {title}", s.name()));
+            }
+            tx.send(Msg::Audit(
+                AuditEntry::new(
+                    &format!("API {name}"),
+                    s.name(),
+                    &title,
+                    "",
+                    "",
+                    &match &res {
+                        Ok(_) => "queued".to_string(),
+                        Err(e) => format!("error: {e}"),
+                    },
+                    false,
+                )
+                .with_details("api", 0, 0, false),
+            ));
+        }
+    }
+}
+
+/// Post-sync duplicate cleanup: every kept file and every deleted file is recorded,
+/// deleted files go to the Recycle Bin unless Permanent is configured, and affected
+/// Sonarr/Radarr items are refreshed immediately afterwards.
+pub fn delete_duplicates(
+    cfg: Config,
+    delete_plan: Vec<(usize, Row)>,
+    kept_rows: Vec<Row>,
+    demo: bool,
+    tx: Tx,
+) {
+    let total = delete_plan.len().max(1);
+    let mut deleted = 0usize;
+    let mut errors = 0usize;
+    let mut reclaimed = 0u64;
+    let mut rescans: BTreeSet<(u8, i64, String)> = BTreeSet::new();
+    let svc_n = |s: Service| if s == Service::Sonarr { 0u8 } else { 1u8 };
+
+    tx.send(Msg::Progress(0.05, "Recording kept copies…".into()));
+    // A manually kept copy may live on a different path than the library currently records.
+    // Relink it first so deleting the old copy can never leave a ghost entry behind.
+    let mut failed_groups: HashSet<String> = HashSet::new();
+    for r in &kept_rows {
+        if r.action == Action::Relink && !r.applied {
+            let new_path = r.new_item_path.clone().unwrap_or_default();
+            tx.log(
+                Level::Info,
+                format!(
+                    "Relinking kept copy {} {} -> {}",
+                    r.title,
+                    r.detail,
+                    if new_path.is_empty() {
+                        "(no folder)"
+                    } else {
+                        &new_path
+                    }
+                ),
+            );
+            let res = if new_path.is_empty() {
+                Err("no target folder for the kept copy".to_string())
+            } else {
+                apply_relink(&cfg, r.service, r.item_id, &new_path, &r.title, demo, &tx)
+            };
+            if res.is_ok() {
+                rescans.insert((svc_n(r.service), r.item_id, r.title.clone()));
+            } else if let Some(g) = &r.group {
+                failed_groups.insert(g.clone());
+            }
+            tx.send(Msg::Audit(
+                AuditEntry::new(
+                    "Relink",
+                    r.service.name(),
+                    &format!("{} {}", r.title, r.detail),
+                    &r.item_path,
+                    &new_path,
+                    &match &res {
+                        Ok(m) => format!(
+                            "ok: {m} (kept copy{})",
+                            if r.keep_overridden {
+                                ", manual override"
+                            } else {
+                                ""
+                            }
+                        ),
+                        Err(e) => format!("error: {e} — deletion skipped for this group"),
+                    },
+                    false,
+                )
+                .with_details("relink", 0, 0, r.keep_overridden),
+            ));
+        }
+    }
+    for r in &kept_rows {
+        let path = r.target_file().to_string();
+        let how = if r.keep_overridden {
+            format!(
+                "manual override — kept {} ({}p, {})",
+                r.quality,
+                r.res,
+                human_size(r.size)
+            )
+        } else {
+            format!(
+                "best quality — kept {} ({}p, {})",
+                r.quality,
+                r.res,
+                human_size(r.size)
+            )
+        };
+        tx.log(
+            Level::Info,
+            format!(
+                "Keep {} {} -> {} ({})",
+                r.title,
+                r.detail,
+                path,
+                if r.keep_overridden {
+                    "manual override"
+                } else {
+                    "auto"
+                }
+            ),
+        );
+        tx.send(Msg::Audit(
+            AuditEntry::new(
+                "Keep",
+                r.service.name(),
+                &format!("{} {}", r.title, r.detail),
+                &path,
+                &path,
+                &how,
+                false,
+            )
+            .with_details("keep", r.size, 0, r.keep_overridden),
+        ));
+    }
+
+    for (i, r) in &delete_plan {
+        let file = r.target_file().to_string();
+        tx.send(Msg::Progress(
+            0.1 + 0.75 * (deleted + errors) as f32 / total as f32,
+            format!("Deleting {file}"),
+        ));
+        if let Some(g) = &r.group {
+            if failed_groups.contains(g) {
+                let e = "kept copy could not be relinked — deletion skipped to avoid a ghost entry"
+                    .to_string();
+                errors += 1;
+                tx.log(Level::Error, format!("Delete {file} skipped: {e}"));
+                tx.send(Msg::ApplyRow(*i, Err(e)));
+                continue;
+            }
+        }
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(r.size);
+        let mut to = String::new();
+        let res: Result<String, String> = if demo {
+            std::thread::sleep(Duration::from_millis(140));
+            if cfg.delete_mode == DeleteMode::RecycleBin {
+                to = "Recycle Bin (sample data)".into();
+                Ok("moved to Recycle Bin (simulated)".into())
+            } else {
+                to = "Permanently deleted (sample data)".into();
+                Ok("permanently deleted (simulated)".into())
+            }
+        } else if !Path::new(&file).is_file() {
+            Err("file no longer exists (drive disconnected or already removed)".into())
+        } else if cfg.delete_mode == DeleteMode::RecycleBin {
+            to = "Recycle Bin".into();
+            recycle::delete_to_recycle_bin(Path::new(&file))
+                .map(|_| "moved to Recycle Bin".to_string())
+        } else {
+            to = "Permanently deleted".into();
+            std::fs::remove_file(&file)
+                .map(|_| "permanently deleted".to_string())
+                .map_err(|e| e.to_string())
+        };
+        let ok = res.is_ok();
+        match &res {
+            Ok(m) => {
+                deleted += 1;
+                reclaimed += size;
+                tx.log(
+                    Level::Ok,
+                    format!("Delete {} ({}) -> {m}", file, human_size(size)),
+                );
+            }
+            Err(e) => {
+                errors += 1;
+                tx.log(Level::Error, format!("Delete {file} failed: {e}"));
+            }
+        }
+        tx.send(Msg::Audit(
+            AuditEntry::new(
+                "Delete",
+                r.service.name(),
+                &format!("{} {}", r.title, r.detail),
+                &file,
+                &to,
                 &match &res {
-                    Ok(_) => "queued".to_string(),
+                    Ok(m) => format!("ok: {m}; reclaimed {}", human_size(size)),
                     Err(e) => format!("error: {e}"),
                 },
                 false,
-            )));
+            )
+            .with_details("delete", size, if ok { size } else { 0 }, false),
+        ));
+        if ok {
+            rescans.insert((svc_n(r.service), r.item_id, r.title.clone()));
         }
+        tx.send(Msg::ApplyRow(*i, res));
     }
-    tx.send(Msg::Progress(1.0, "Apply finished".into()));
-    tx.send(Msg::ApplyDone);
+
+    tx.send(Msg::Progress(
+        0.9,
+        "Refreshing affected Sonarr/Radarr items…".into(),
+    ));
+    trigger_rescans(&cfg, rescans, demo, &tx);
+
+    let services: BTreeSet<String> = delete_plan
+        .iter()
+        .map(|(_, r)| r.service.name().to_string())
+        .collect();
+    let service_label = if services.is_empty() {
+        "All".to_string()
+    } else {
+        services.into_iter().collect::<Vec<_>>().join(" + ")
+    };
+    let summary = format!(
+        "{} files kept, {} files deleted, {} reclaimed via {} ({} errors)",
+        kept_rows.len(),
+        deleted,
+        human_size(reclaimed),
+        cfg.delete_mode.label(),
+        errors
+    );
+    tx.send(Msg::Audit(
+        AuditEntry::new(
+            "Reclaim summary",
+            &service_label,
+            "Post-sync duplicate cleanup",
+            "",
+            "",
+            &summary,
+            false,
+        )
+        .with_details("summary", 0, reclaimed, false),
+    ));
+    tx.log(
+        if errors > 0 { Level::Warn } else { Level::Ok },
+        format!("Duplicate cleanup finished: {summary}"),
+    );
+    tx.send(Msg::Progress(1.0, "Duplicate cleanup finished".into()));
+    tx.send(Msg::DeleteDone {
+        deleted,
+        kept: kept_rows.len(),
+        errors,
+        reclaimed,
+    });
 }
 
 fn csv_cell(s: &str) -> String {
@@ -396,6 +907,7 @@ fn audit_json(entries: &[AuditEntry]) -> Result<String, String> {
     serde_json::to_string_pretty(&json!({
         "generated": chrono::Local::now().to_rfc3339(),
         "tool": "SortCraft",
+        "version": env!("CARGO_PKG_VERSION"),
         "entries": entries,
     }))
     .map_err(|e| e.to_string())
@@ -425,14 +937,21 @@ pub fn load_audit() -> Vec<AuditEntry> {
     };
     v["entries"]
         .as_array()
-        .map(|a| a.iter().filter_map(|e| serde_json::from_value::<AuditEntry>(e.clone()).ok()).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| serde_json::from_value::<AuditEntry>(e.clone()).ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 pub fn export_audit(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
-    let is_csv = path.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("csv")).unwrap_or(false);
+    let is_csv = path
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("csv"))
+        .unwrap_or(false);
     let data = if is_csv {
-        let mut s = String::from("time,operation,service,title,from,to,result,dry_run\n");
+        let mut s = String::from("time,operation,service,title,from,to,result,dry_run,category,size_bytes,reclaimed_bytes,override_decision\n");
         for e in entries {
             s += &[
                 csv_cell(&e.time),
@@ -443,6 +962,10 @@ pub fn export_audit(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
                 csv_cell(&e.to),
                 csv_cell(&e.result),
                 e.dry_run.to_string(),
+                csv_cell(&e.category),
+                e.size_bytes.to_string(),
+                e.reclaimed_bytes.to_string(),
+                e.override_decision.to_string(),
             ]
             .join(",");
             s.push('\n');
@@ -481,11 +1004,52 @@ mod tests {
     fn audit_exports_json_and_csv_with_all_operations() {
         let dir = test_dir("audit");
         let entries = vec![
-            AuditEntry::new("Backup DB", "Sonarr", "", r"C:\Data\sonarr.db", r"C:\Backups\sonarr.db", "verified", false),
-            AuditEntry::new("Relink", "Sonarr", "Harbor Lights S01E01", r"G:\TV\a.mkv", r"E:\TV\a.mkv", "ok", false),
-            AuditEntry::new("Quarantine", "Radarr", "Paper Lanterns (2021)", r"D:\dup.mp4", r"C:\Q\dup.mp4", "ok", false),
-            AuditEntry::new("Delete", "Radarr", "Paper Lanterns (2021)", r"D:\dup2.mp4", "", "ok", false),
-            AuditEntry::new("API RescanSeries", "Sonarr", "Harbor Lights", "", "", "queued", false),
+            AuditEntry::new(
+                "Backup DB",
+                "Sonarr",
+                "",
+                r"C:\Data\sonarr.db",
+                r"C:\Backups\sonarr.db",
+                "verified",
+                false,
+            ),
+            AuditEntry::new(
+                "Relink",
+                "Sonarr",
+                "Harbor Lights S01E01",
+                r"G:\TV\a.mkv",
+                r"E:\TV\a.mkv",
+                "ok",
+                false,
+            ),
+            AuditEntry::new(
+                "Quarantine",
+                "Radarr",
+                "Paper Lanterns (2021)",
+                r"D:\dup.mp4",
+                r"C:\Q\dup.mp4",
+                "ok",
+                false,
+            ),
+            AuditEntry::new(
+                "Delete",
+                "Radarr",
+                "Paper Lanterns (2021)",
+                r"D:\dup2.mp4",
+                "Recycle Bin",
+                "ok",
+                false,
+            )
+            .with_details("delete", 4_000_000_000, 4_000_000_000, false),
+            AuditEntry::new(
+                "API RescanSeries",
+                "Sonarr",
+                "Harbor Lights",
+                "",
+                "",
+                "queued",
+                false,
+            ),
         ];
         let json = dir.join("audit.json");
         export_audit(&json, &entries).unwrap();
@@ -496,9 +1060,129 @@ mod tests {
         let csv = dir.join("audit.csv");
         export_audit(&csv, &entries).unwrap();
         let text = std::fs::read_to_string(&csv).unwrap();
-        assert!(text.starts_with("time,operation,service,title,from,to,result,dry_run"));
+        assert!(text.starts_with("time,operation,service,title,from,to,result,dry_run,category,size_bytes,reclaimed_bytes,override_decision"));
         assert!(text.contains("Quarantine"));
         assert!(text.contains("API RescanSeries"));
+        assert!(text.contains("4000000000,false"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demo_duplicate_cleanup_keeps_best_deletes_losers_and_records_reclaimed_space() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Tx {
+            tx,
+            ctx: eframe::egui::Context::default(),
+        };
+        let mut rows = crate::demo::rows();
+        let rules = Rules::default();
+        consolidate(&mut rows, &rules);
+        let plan: Vec<(usize, Row)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.group.is_some() && !r.keep && r.on_disk && r.selected)
+            .map(|(i, r)| (i, r.clone()))
+            .collect();
+        let kept: Vec<Row> = rows
+            .iter()
+            .filter(|r| r.group.is_some() && r.keep)
+            .cloned()
+            .collect();
+        assert_eq!(plan.len(), 3);
+        assert_eq!(kept.len(), 2);
+        delete_duplicates(Config::default(), plan, kept, true, tx);
+
+        let mut audits = vec![];
+        let mut done = None;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Msg::Audit(e) => audits.push(e),
+                Msg::DeleteDone {
+                    deleted,
+                    kept,
+                    errors,
+                    reclaimed,
+                } => done = Some((deleted, kept, errors, reclaimed)),
+                _ => {}
+            }
+        }
+        assert!(audits
+            .iter()
+            .any(|e| e.operation == "Keep" && e.category == "keep"));
+        assert!(audits
+            .iter()
+            .any(|e| e.operation == "Delete" && e.category == "delete" && e.reclaimed_bytes > 0));
+        assert!(audits
+            .iter()
+            .any(|e| e.category == "summary" && e.reclaimed_bytes > 0));
+        assert!(audits.iter().any(|e| e.operation.contains("API Rescan")));
+        let (deleted, kept, errors, reclaimed) = done.unwrap();
+        assert_eq!((deleted, kept, errors), (3, 2, 0));
+        assert!(reclaimed > 50_000_000_000);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn recycle_bin_operation_removes_a_test_file() {
+        let dir = test_dir("recycle");
+        let file = dir.join("sortcraft-recycle-smoke-test.txt");
+        std::fs::write(&file, b"recycle bin smoke test").unwrap();
+        recycle::delete_to_recycle_bin(&file).expect("Recycle Bin operation should succeed");
+        assert!(
+            !file.exists(),
+            "file should have been moved to the Recycle Bin"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_override_keeps_chosen_copy_relinks_it_and_deletes_previous_best() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Tx {
+            tx,
+            ctx: eframe::egui::Context::default(),
+        };
+        let mut rows = crate::demo::rows();
+        let rules = Rules::default();
+        consolidate(&mut rows, &rules);
+        let chosen = rows
+            .iter()
+            .position(|r| {
+                r.title == "Paper Lanterns" && r.quality == "WEBRip-1080p" && r.group.is_some()
+            })
+            .expect("sample 1080p copy");
+        assert!(override_keep(&mut rows, chosen, &rules));
+        assert!(rows[chosen].keep && rows[chosen].keep_overridden);
+        assert_eq!(rows[chosen].action, Action::Relink);
+        let plan: Vec<(usize, Row)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.group.is_some() && !r.keep && r.on_disk && r.selected)
+            .map(|(i, r)| (i, r.clone()))
+            .collect();
+        let kept: Vec<Row> = rows
+            .iter()
+            .filter(|r| r.group.is_some() && r.keep)
+            .cloned()
+            .collect();
+        delete_duplicates(Config::default(), plan, kept, true, tx);
+        let mut audits = vec![];
+        while let Ok(m) = rx.try_recv() {
+            if let Msg::Audit(e) = m {
+                audits.push(e);
+            }
+        }
+        assert!(audits
+            .iter()
+            .any(|e| e.operation == "Relink" && e.override_decision));
+        assert!(audits
+            .iter()
+            .any(|e| e.operation == "Keep" && e.override_decision));
+        let summary = audits
+            .iter()
+            .find(|e| e.category == "summary")
+            .expect("summary");
+        assert!(summary.reclaimed_bytes > 90_000_000_000);
+        assert!(summary.result.contains("3 files deleted"));
     }
 }

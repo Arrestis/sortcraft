@@ -1,7 +1,10 @@
 use crate::model::*;
 use crate::theme::*;
 use crate::{demo, hat, ops, scan, splash};
-use eframe::egui::{self, Align, Align2, Color32, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
+    StrokeKind, Ui,
+};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -51,12 +54,19 @@ pub struct App {
     scan_done_at: Option<chrono::DateTime<chrono::Local>>,
     scan_for: (bool, bool),
     after: After,
+    sync_completed_at: Option<chrono::DateTime<chrono::Local>>,
+    sync_requested: bool,
     drives_info: Vec<DriveInfo>,
     counts: LibCounts,
     dry_run: bool,
     confirm_open: bool,
     confirm_text: String,
     confirm_delete_ok: bool,
+    confirm_perm_open: bool,
+    confirm_perm_text: String,
+    confirm_perm_ok: bool,
+    last_reclaimed: u64,
+    last_delete_summary: Option<String>,
     settings_open: bool,
     show_keys: bool,
     conn: [Option<Result<String, String>>; 2],
@@ -104,12 +114,19 @@ fn action_color(a: Action) -> Color32 {
 }
 
 fn badge(ui: &mut Ui, text: &str, fill: Color32, dark_text: bool) -> egui::Response {
-    let color = if dark_text { Color32::from_rgb(0x1a, 0x1a, 0x1a) } else { Color32::WHITE };
-    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), color);
+    let color = if dark_text {
+        Color32::from_rgb(0x1a, 0x1a, 0x1a)
+    } else {
+        Color32::WHITE
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(12.0), color);
     let size = galley.size() + egui::vec2(14.0, 6.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 3.0, fill);
-    ui.painter().galley(rect.min + egui::vec2(7.0, 3.0), galley, color);
+    ui.painter()
+        .galley(rect.min + egui::vec2(7.0, 3.0), galley, color);
     resp
 }
 
@@ -134,26 +151,50 @@ fn toggle_switch(ui: &mut Ui, on: &mut bool, color: Color32) -> egui::Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let bg = if *on { color } else { Color32::from_rgb(0x4a, 0x4a, 0x4a) };
+    let bg = if *on {
+        color
+    } else {
+        Color32::from_rgb(0x4a, 0x4a, 0x4a)
+    };
     ui.painter().rect_filled(rect, 10.0, bg);
     let x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.5, Color32::WHITE);
+    ui.painter()
+        .circle_filled(egui::pos2(x, rect.center().y), 7.5, Color32::WHITE);
     resp
 }
 
 /// Pill toggle for choosing target services in the top bar.
 fn service_toggle(ui: &mut Ui, label: &str, color: Color32, on: &mut bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(112.0, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(104.0, 32.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
     }
     let p = ui.painter();
-    let fill = if *on { color.gamma_multiply(0.16) } else { Color32::from_rgb(0x33, 0x33, 0x33) };
-    p.rect(rect, 16.0, fill, Stroke::new(1.0_f32, if *on { color } else { CARD_BORDER }), StrokeKind::Inside);
-    let bx = egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(16.0, 16.0));
+    let fill = if *on {
+        color.gamma_multiply(0.16)
+    } else {
+        Color32::from_rgb(0x33, 0x33, 0x33)
+    };
+    p.rect(
+        rect,
+        16.0,
+        fill,
+        Stroke::new(1.0_f32, if *on { color } else { CARD_BORDER }),
+        StrokeKind::Inside,
+    );
+    let bx = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 20.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
     if *on {
         p.rect_filled(bx, 3.0, color);
-        p.text(bx.center(), Align2::CENTER_CENTER, "✔", FontId::proportional(12.0), Color32::from_rgb(0x18, 0x18, 0x18));
+        p.text(
+            bx.center(),
+            Align2::CENTER_CENTER,
+            "✔",
+            FontId::proportional(12.0),
+            Color32::from_rgb(0x18, 0x18, 0x18),
+        );
     } else {
         p.rect_stroke(bx, 3.0, Stroke::new(1.5_f32, TEXT_DIM), StrokeKind::Inside);
     }
@@ -168,8 +209,20 @@ fn service_toggle(ui: &mut Ui, label: &str, color: Color32, on: &mut bool) -> eg
 }
 
 /// Icon-over-label toolbar button in the page toolbar.
-fn tool_button(ui: &mut Ui, icon: &str, label: &str, enabled: bool, accent: Color32) -> bool {
-    let w = (ui.fonts(|f| f.layout_no_wrap(label.into(), FontId::proportional(12.0), TEXT).size().x) + 20.0).max(64.0);
+fn tool_button(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    enabled: bool,
+    accent: Color32,
+    tip: &str,
+) -> bool {
+    let w = (ui.fonts(|f| {
+        f.layout_no_wrap(label.into(), FontId::proportional(12.0), TEXT)
+            .size()
+            .x
+    }) + 18.0)
+        .max(60.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 58.0), Sense::click());
     let p = ui.painter();
     if enabled && resp.hovered() {
@@ -182,8 +235,25 @@ fn tool_button(ui: &mut Ui, icon: &str, label: &str, enabled: bool, accent: Colo
     } else {
         Color32::from_rgb(0xcf, 0xcf, 0xcf)
     };
-    p.text(egui::pos2(rect.center().x, rect.top() + 21.0), Align2::CENTER_CENTER, icon, FontId::proportional(23.0), col);
-    p.text(egui::pos2(rect.center().x, rect.top() + 46.0), Align2::CENTER_CENTER, label, FontId::proportional(12.0), col);
+    p.text(
+        egui::pos2(rect.center().x, rect.top() + 21.0),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(23.0),
+        col,
+    );
+    p.text(
+        egui::pos2(rect.center().x, rect.top() + 46.0),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        col,
+    );
+    let resp = if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    };
     resp.clicked() && enabled
 }
 
@@ -198,10 +268,42 @@ impl App {
         let (tx, rx) = channel();
         // Screenshot runs must be deterministic: never let a saved user config
         // change the content of the captured window.
-        let cfg = if shot.is_some() { Config::default() } else { Config::load() };
+        let mut cfg = if shot.is_some() {
+            Config::default()
+        } else {
+            Config::load()
+        };
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = args.iter().position(|a| a == "--zoom") {
+            if let Some(z) = args.get(pos + 1).and_then(|s| s.parse::<f32>().ok()) {
+                cfg.ui_scale = z.clamp(0.75, 1.5);
+            }
+        }
+        let initial_view = args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|w| w[0] == "--view")
+            .map(|w| match w[1].to_lowercase().as_str() {
+                "backups" => View::Backups,
+                "drives" => View::Drives,
+                "duplicates" => View::Duplicates,
+                "missing" => View::Missing,
+                "activity" => View::Activity,
+                "settings" => View::Settings,
+                _ => View::Dashboard,
+            })
+            .unwrap_or(View::Dashboard);
+        cc.egui_ctx.set_zoom_factor(cfg.ui_scale.clamp(0.75, 1.5));
+        if shot.is_some() {
+            // Deterministic capture: never let the real mouse position open hover tooltips.
+            cc.egui_ctx
+                .all_styles_mut(|s| s.interaction.tooltip_delay = 86_400.0);
+        }
         let mut app = App {
             cfg,
-            view: View::Dashboard,
+            view: initial_view,
             rows: vec![],
             audit: vec![],
             audit_saved: 0,
@@ -214,17 +316,27 @@ impl App {
             progress: 0.0,
             progress_text: String::new(),
             rx,
-            tx: Tx { tx, ctx: cc.egui_ctx.clone() },
+            tx: Tx {
+                tx,
+                ctx: cc.egui_ctx.clone(),
+            },
             backups: vec![],
             scan_done_at: None,
             scan_for: (false, false),
             after: After::Nothing,
+            sync_completed_at: None,
+            sync_requested: false,
             drives_info: vec![],
             counts: LibCounts::default(),
             dry_run: true,
             confirm_open: false,
             confirm_text: String::new(),
             confirm_delete_ok: false,
+            confirm_perm_open: false,
+            confirm_perm_text: String::new(),
+            confirm_perm_ok: false,
+            last_reclaimed: 0,
+            last_delete_summary: None,
             settings_open: false,
             show_keys: false,
             conn: [None, None],
@@ -240,22 +352,52 @@ impl App {
             app.audit = ops::load_audit();
             app.audit_saved = app.audit.len();
         }
-        app.log(Level::Info, "SortCraft ready. Safety first: back up databases, then run a Dry-Run Scan.");
-        app.log(Level::Info, format!("Settings file: {}", Config::path().display()));
+        app.log(
+            Level::Info,
+            "SortCraft ready. Safety first: back up databases, then run a Dry-Run Scan.",
+        );
+        app.log(
+            Level::Info,
+            format!("Settings file: {}", Config::path().display()),
+        );
         if !app.audit.is_empty() {
-            app.log(Level::Info, format!("Loaded {} audit entries from {}", app.audit.len(), ops::audit_log_path().display()));
+            app.log(
+                Level::Info,
+                format!(
+                    "Loaded {} audit entries from {}",
+                    app.audit.len(),
+                    ops::audit_log_path().display()
+                ),
+            );
         }
         if !app.cfg.configured(Service::Sonarr) && !app.cfg.configured(Service::Radarr) {
             app.log(Level::Warn, "No Sonarr/Radarr API keys yet — open Settings, or load the sample data to try the workflow.");
         }
         if shot.is_some() {
             app.load_demo();
+            if args.iter().any(|a| a == "--armed") {
+                app.dry_run = false;
+            }
+            if args.iter().any(|a| a == "--confirm-delete") {
+                app.confirm_perm_open = true;
+                app.confirm_perm_text.clear();
+                app.confirm_perm_ok = false;
+            }
+            if args.iter().any(|a| a == "--confirm-apply") {
+                app.confirm_open = true;
+                app.confirm_text.clear();
+                app.confirm_delete_ok = false;
+            }
         }
         app
     }
 
     fn log(&mut self, level: Level, text: impl Into<String>) {
-        self.logs.push(LogLine { time: chrono::Local::now().format("%H:%M:%S").to_string(), level, text: text.into() });
+        self.logs.push(LogLine {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            level,
+            text: text.into(),
+        });
         if self.logs.len() > 5000 {
             self.logs.drain(0..1000);
         }
@@ -269,30 +411,58 @@ impl App {
         self.counts = demo::counts();
         self.scan_done_at = Some(chrono::Local::now());
         self.scan_for = (true, true);
+        self.sync_completed_at = Some(chrono::Local::now());
+        self.sync_requested = false;
+        self.last_reclaimed = 0;
+        self.last_delete_summary = None;
         let now = chrono::Local::now();
-        self.backups = vec![BackupRecord {
-            service: Service::Sonarr,
-            time: now,
-            path: format!("{}\\sonarr_{}.db", self.cfg.backup_dir, now.format("%Y%m%d_%H%M%S")),
-            size: 48_234_496,
-            sha256: "3f9a1c0e7b52d4a8".into(),
-            verified: true,
-            method: "File copy (sample data)".into(),
-            error: None,
-        }];
-        let lines: [(Level, &str); 12] = [
+        self.backups = vec![
+            BackupRecord {
+                service: Service::Sonarr,
+                time: now,
+                path: format!(
+                    "{}\\sonarr_{}.db",
+                    self.cfg.backup_dir,
+                    now.format("%Y%m%d_%H%M%S")
+                ),
+                size: 48_234_496,
+                sha256: "3f9a1c0e7b52d4a8".into(),
+                verified: true,
+                method: "File copy (sample data)".into(),
+                error: None,
+            },
+            BackupRecord {
+                service: Service::Radarr,
+                time: now,
+                path: format!(
+                    "{}\\radarr_{}.db",
+                    self.cfg.backup_dir,
+                    now.format("%Y%m%d_%H%M%S")
+                ),
+                size: 31_457_280,
+                sha256: "9b71e442c0a8d1f3".into(),
+                verified: true,
+                method: "File copy (sample data)".into(),
+                error: None,
+            },
+        ];
+        let lines: [(Level, &str); 16] = [
             (Level::Info, "Sample data loaded — nothing on disk or in Sonarr/Radarr will be touched."),
             (Level::Ok, "Sonarr backup verified: sonarr_backup.db (48.2 MB, sha256 3f9a1c0e…)"),
-            (Level::Api, "Sonarr GET /api/v3/series → 200 (214 items)"),
-            (Level::Api, "Sonarr GET /api/v3/rootfolder → 200 (2 items)"),
-            (Level::Api, "Radarr GET /api/v3/movie → 200 (1286 items)"),
+            (Level::Ok, "Radarr backup verified: radarr_backup.db (31.5 MB, sha256 9b71e442…)"),
+            (Level::Api, "Sonarr GET /api/v3/series -> 200 (214 items)"),
+            (Level::Api, "Sonarr GET /api/v3/rootfolder -> 200 (2 items)"),
+            (Level::Api, "Radarr GET /api/v3/movie -> 200 (1286 items)"),
             (Level::Scan, "Scanning D:\\ for video files… 1284 found"),
             (Level::Scan, "Scanning E:\\ for video files… 2310 found"),
             (Level::Warn, "Read error on F:\\$Extend: access denied (3 folders skipped)"),
             (Level::Error, "Drive G:\\ is offline — skipped"),
             (Level::Scan, "Matching files to library… 6 relinks, 2 duplicate groups, 3 missing"),
-            (Level::Ok, "Dry-Run complete. Review proposed actions, then back up Radarr to unlock Apply."),
-            (Level::Info, "Waiting for: Radarr database backup."),
+            (Level::Ok, "Library sync verified — relinks applied and active HDD paths verified."),
+            (Level::Info, "Post-sync duplicate ranking: keep best quality, prefer existing file, larger size breaks ties."),
+            (Level::Scan, "Duplicate preview: 2 groups, 3 files queued for Recycle Bin, 53.28 GB reclaimable."),
+            (Level::Ok, "Dry-Run complete. Review the Duplicates view, then switch Dry-Run off to unlock Delete Duplicates."),
+            (Level::Info, "Waiting for: Dry-Run mode switched off and your confirmation."),
         ];
         for (l, t) in lines {
             self.log(l, t);
@@ -316,6 +486,7 @@ impl App {
                     "dry-run — not applied",
                     true,
                 )
+                .with_details("plan", r.size, 0, r.keep_overridden)
             })
             .collect();
         self.audit.extend(entries);
@@ -334,15 +505,21 @@ impl App {
 
     // ---------- safety gates
     fn fresh_backup(&self, s: Service) -> Option<&BackupRecord> {
-        let limit = chrono::Local::now() - chrono::Duration::minutes(self.cfg.backup_fresh_minutes.max(1));
-        self.backups.iter().rev().find(|b| b.service == s && b.verified && b.time > limit)
+        let limit =
+            chrono::Local::now() - chrono::Duration::minutes(self.cfg.backup_fresh_minutes.max(1));
+        self.backups
+            .iter()
+            .rev()
+            .find(|b| b.service == s && b.verified && b.time > limit)
     }
     fn gate_backup(&self) -> bool {
         let s = self.services();
         !s.is_empty() && s.iter().all(|x| self.fresh_backup(*x).is_some())
     }
     fn gate_scan(&self) -> bool {
-        self.scan_done_at.is_some() && (!self.cfg.use_sonarr || self.scan_for.0) && (!self.cfg.use_radarr || self.scan_for.1)
+        self.scan_done_at.is_some()
+            && (!self.cfg.use_sonarr || self.scan_for.0)
+            && (!self.cfg.use_radarr || self.scan_for.1)
     }
     fn in_services(&self, r: &Row) -> bool {
         match r.service {
@@ -354,15 +531,130 @@ impl App {
         self.rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.selected && r.action.is_change() && !r.applied && r.error.is_none() && self.in_services(r))
+            .filter(|(_, r)| {
+                r.selected
+                    && r.action.is_change()
+                    && !r.applied
+                    && r.error.is_none()
+                    && self.in_services(r)
+            })
             .map(|(i, r)| (i, r.clone()))
             .collect()
     }
+    /// Lower-ranked duplicate copies queued for post-sync cleanup.
+    fn delete_plan(&self) -> Vec<(usize, Row)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                self.in_services(r)
+                    && r.group.is_some()
+                    && r.on_disk
+                    && r.error.is_none()
+                    && !r.applied
+                    && !r.keep
+                    && r.selected
+            })
+            .map(|(i, r)| (i, r.clone()))
+            .collect()
+    }
+    /// The copy kept in each duplicate group (including manual overrides).
+    fn kept_rows(&self) -> Vec<Row> {
+        self.rows
+            .iter()
+            .filter(|r| {
+                self.in_services(r) && r.group.is_some() && r.on_disk && r.error.is_none() && r.keep
+            })
+            .cloned()
+            .collect()
+    }
+    fn duplicate_group_count(&self) -> usize {
+        use std::collections::BTreeSet;
+        self.rows
+            .iter()
+            .filter(|r| self.in_services(r) && r.group.is_some() && r.on_disk && r.error.is_none())
+            .filter_map(|r| r.group.clone())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+    /// Every duplicate path on an active HDD must still be verified before cleanup unlocks.
+    fn dup_paths_verified(&self) -> bool {
+        let mut any = false;
+        for r in self
+            .rows
+            .iter()
+            .filter(|r| self.in_services(r) && r.group.is_some() && r.on_disk && !r.applied)
+        {
+            any = true;
+            if r.error.is_some() {
+                return false;
+            }
+            let p = r.target_file();
+            if let Some(d) = self.drives_info.iter().find(|d| path_under(p, &d.path)) {
+                if !d.online {
+                    return false;
+                }
+            }
+            if !self.demo && !std::path::Path::new(p).is_file() {
+                return false;
+            }
+        }
+        if !any {
+            return true;
+        }
+        true
+    }
+    /// Post-sync duplicate cleanup is available only after a completed library sync
+    /// has verified every active-HDD path in the duplicate groups.
+    fn post_sync_ready(&self) -> bool {
+        self.sync_completed_at.is_some() && self.dup_paths_verified()
+    }
+    fn can_delete_duplicates(&self) -> bool {
+        self.busy.is_none()
+            && self.gate_backup()
+            && self.gate_scan()
+            && self.post_sync_ready()
+            && !self.dry_run
+            && !self.delete_plan().is_empty()
+    }
+    fn delete_block_reason(&self) -> String {
+        if self.busy.is_some() {
+            return "A task is already running.".into();
+        }
+        let mut missing = vec![];
+        if !self.gate_backup() {
+            missing.push("fresh verified database backups");
+        }
+        if !self.gate_scan() {
+            missing.push("a completed Dry-Run scan");
+        }
+        if !self.post_sync_ready() {
+            missing.push("a completed Sync Libraries to Disk with verified active-HDD paths");
+        }
+        if self.dry_run {
+            missing.push("Dry-Run mode switched off");
+        }
+        if self.delete_plan().is_empty() {
+            missing.push("at least one lower-ranked copy selected for deletion");
+        }
+        if missing.is_empty() {
+            "Ready to delete duplicates.".into()
+        } else {
+            format!("Locked until: {}.", missing.join(", "))
+        }
+    }
     fn can_apply(&self) -> bool {
-        self.busy.is_none() && self.gate_backup() && self.gate_scan() && !self.dry_run && !self.plan().is_empty()
+        self.busy.is_none()
+            && self.gate_backup()
+            && self.gate_scan()
+            && !self.dry_run
+            && !self.plan().is_empty()
     }
     fn counts_for(&self, f: impl Fn(&Row) -> bool) -> usize {
-        self.rows.iter().filter(|r| self.in_services(r) && f(r)).count()
+        self.rows
+            .iter()
+            .filter(|r| self.in_services(r) && f(r))
+            .count()
     }
 
     // ---------- background jobs
@@ -371,16 +663,28 @@ impl App {
             return;
         }
         if self.services().is_empty() {
-            self.banners.push((Level::Warn, "Select Sonarr, Radarr or both at the top first.".into()));
+            self.banners.push((
+                Level::Warn,
+                "Select Sonarr, Radarr or both at the top first.".into(),
+            ));
             return;
         }
         self.after = after;
+        self.sync_requested = after == After::Sync;
+        self.sync_completed_at = None;
+        self.last_delete_summary = None;
+        self.last_reclaimed = 0;
         if self.demo {
             self.log(Level::Info, "Re-running Dry-Run on sample data.");
             self.rows = demo::rows();
             consolidate(&mut self.rows, &self.cfg.rules);
             self.scan_done_at = Some(chrono::Local::now());
             self.scan_for = (self.cfg.use_sonarr, self.cfg.use_radarr);
+            if after == After::Sync {
+                // Sample data already has a verified sync state; a fresh sync request
+                // still walks the plan when relinks remain.
+                self.sync_completed_at = None;
+            }
             self.plan_audit();
             self.finish_after();
             return;
@@ -388,8 +692,16 @@ impl App {
         self.busy = Some("Dry-Run Scan".into());
         self.progress = 0.0;
         self.scan_for = (self.cfg.use_sonarr, self.cfg.use_radarr);
-        let names = self.services().iter().map(|s| s.name()).collect::<Vec<_>>().join(" + ");
-        self.log(Level::Info, format!("Dry-Run Scan started ({names}) — nothing will be changed."));
+        let names = self
+            .services()
+            .iter()
+            .map(|s| s.name())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        self.log(
+            Level::Info,
+            format!("Dry-Run Scan started ({names}) — nothing will be changed."),
+        );
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let (us, ur) = self.scan_for;
@@ -403,14 +715,41 @@ impl App {
         match self.after {
             After::Sync => {
                 self.view = View::Drives;
-                let n = self.rows.iter().filter(|r| r.status == Status::Relink).count();
-                self.log(Level::Info, format!("Sync proposal: {n} library entries can be relinked to files found on your drives."));
+                let n = self
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        self.in_services(r)
+                            && r.action == Action::Relink
+                            && !r.applied
+                            && r.error.is_none()
+                    })
+                    .count();
+                if n == 0 {
+                    self.sync_requested = false;
+                    if self.dup_paths_verified() {
+                        self.sync_completed_at = Some(chrono::Local::now());
+                        self.log(Level::Ok, "Library is in sync — active HDD paths verified. Post-sync duplicate cleanup is ready.");
+                        self.banners.push((Level::Ok, "Sync verified: every duplicate path on active HDDs exists. Duplicate cleanup is ready once Dry-Run is off.".into()));
+                        self.view = View::Duplicates;
+                    } else {
+                        self.log(Level::Warn, "Sync could not verify every duplicate path on active HDDs — reconnect the drive and re-scan.");
+                    }
+                } else {
+                    self.log(
+                        Level::Info,
+                        format!("Sync proposal: {n} library entries can be relinked. Switch Dry-Run off and Apply Changes to complete the sync; duplicate deletion unlocks afterwards."),
+                    );
+                }
             }
             After::Consolidate => {
                 consolidate(&mut self.rows, &self.cfg.rules);
                 self.view = View::Duplicates;
                 let n = self.rows.iter().filter(|r| r.group.is_some()).count();
-                self.log(Level::Info, format!("Duplicates ranked: {n} candidate files."));
+                self.log(
+                    Level::Info,
+                    format!("Duplicates ranked: {n} candidate files."),
+                );
             }
             After::Nothing => {}
         }
@@ -423,11 +762,17 @@ impl App {
         }
         let s = self.services();
         if s.is_empty() {
-            self.banners.push((Level::Warn, "Select Sonarr, Radarr or both at the top first.".into()));
+            self.banners.push((
+                Level::Warn,
+                "Select Sonarr, Radarr or both at the top first.".into(),
+            ));
             return;
         }
         self.busy = Some("Backing up databases".into());
-        self.log(Level::Info, format!("Creating timestamped backups in {}", self.cfg.backup_dir));
+        self.log(
+            Level::Info,
+            format!("Creating timestamped backups in {}", self.cfg.backup_dir),
+        );
         let (cfg, tx, demo) = (self.cfg.clone(), self.tx.clone(), self.demo);
         std::thread::spawn(move || ops::backup(cfg, s, demo, tx));
     }
@@ -438,15 +783,49 @@ impl App {
             return;
         }
         self.busy = Some("Applying changes".into());
-        self.log(Level::Warn, format!("Applying {} approved changes…", plan.len()));
+        self.log(
+            Level::Warn,
+            format!("Applying {} approved changes…", plan.len()),
+        );
         let (cfg, tx, demo) = (self.cfg.clone(), self.tx.clone(), self.demo);
         std::thread::spawn(move || ops::apply(cfg, plan, demo, tx));
+    }
+
+    fn start_delete_duplicates(&mut self) {
+        if !self.can_delete_duplicates() {
+            self.log(
+                Level::Warn,
+                format!(
+                    "Delete Duplicates is locked. {}",
+                    self.delete_block_reason()
+                ),
+            );
+            return;
+        }
+        let delete_plan = self.delete_plan();
+        let kept = self.kept_rows();
+        self.busy = Some("Deleting duplicates".into());
+        self.progress = 0.0;
+        self.log(
+            Level::Warn,
+            format!(
+                "Post-sync duplicate cleanup started: deleting {} files via {}, keeping {} files…",
+                delete_plan.len(),
+                self.cfg.delete_mode.label(),
+                kept.len()
+            ),
+        );
+        let (cfg, tx, demo) = (self.cfg.clone(), self.tx.clone(), self.demo);
+        std::thread::spawn(move || ops::delete_duplicates(cfg, delete_plan, kept, demo, tx));
     }
 
     fn test_connection(&mut self, s: Service) {
         let (cfg, tx) = (self.cfg.clone(), self.tx.clone());
         self.conn[s as usize] = None;
-        self.log(Level::Info, format!("Testing {} connection at {}", s.name(), cfg.url(s)));
+        self.log(
+            Level::Info,
+            format!("Testing {} connection at {}", s.name(), cfg.url(s)),
+        );
         std::thread::spawn(move || {
             let c = crate::arr::Client::new(s, cfg.url(s), cfg.key(s));
             let r = c.status(&tx);
@@ -456,10 +835,16 @@ impl App {
 
     fn export_audit(&mut self) {
         if self.audit.is_empty() {
-            self.banners.push((Level::Warn, "The audit log is empty — run a scan or backup first.".into()));
+            self.banners.push((
+                Level::Warn,
+                "The audit log is empty — run a scan or backup first.".into(),
+            ));
             return;
         }
-        let name = format!("sortcraft-audit-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        let name = format!(
+            "sortcraft-audit-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Export audit log")
             .set_file_name(&name)
@@ -468,8 +853,17 @@ impl App {
             .save_file()
         {
             match ops::export_audit(&p, &self.audit) {
-                Ok(_) => self.log(Level::Ok, format!("Audit log exported ({} entries) → {}", self.audit.len(), p.display())),
-                Err(e) => self.banners.push((Level::Error, format!("Export failed: {e}"))),
+                Ok(_) => self.log(
+                    Level::Ok,
+                    format!(
+                        "Audit log exported ({} entries) -> {}",
+                        self.audit.len(),
+                        p.display()
+                    ),
+                ),
+                Err(e) => self
+                    .banners
+                    .push((Level::Error, format!("Export failed: {e}"))),
             }
         }
     }
@@ -487,7 +881,9 @@ impl App {
                 Msg::Conn(s, r) => {
                     match &r {
                         Ok(v) => self.log(Level::Ok, format!("{} connected: {v}", s.name())),
-                        Err(e) => self.log(Level::Error, format!("{} connection failed: {e}", s.name())),
+                        Err(e) => {
+                            self.log(Level::Error, format!("{} connection failed: {e}", s.name()))
+                        }
                     }
                     self.conn[s as usize] = Some(r);
                 }
@@ -513,8 +909,10 @@ impl App {
                 Msg::ScanDone(Err(e)) => {
                     self.busy = None;
                     self.after = After::Nothing;
+                    self.sync_requested = false;
                     self.log(Level::Error, format!("Scan failed: {e}"));
-                    self.banners.push((Level::Error, format!("Scan failed: {e}")));
+                    self.banners
+                        .push((Level::Error, format!("Scan failed: {e}")));
                 }
                 Msg::BackupDone(recs) => {
                     self.busy = None;
@@ -531,23 +929,115 @@ impl App {
                         }
                     }
                 }
+                Msg::DeleteDone {
+                    deleted,
+                    kept,
+                    errors,
+                    reclaimed,
+                } => {
+                    self.busy = None;
+                    self.dry_run = true;
+                    self.last_reclaimed = reclaimed;
+                    self.confirm_perm_ok = false;
+                    let mode = self.cfg.delete_mode.label();
+                    let summary = format!(
+                        "{deleted} files deleted via {mode}, {kept} kept, {} reclaimed{}",
+                        human_size(reclaimed),
+                        if errors > 0 {
+                            format!(", {errors} could not be deleted")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    self.last_delete_summary = Some(summary.clone());
+                    for r in &mut self.rows {
+                        if r.group.is_some() && r.applied && !r.keep {
+                            r.on_disk = false;
+                        }
+                        if r.group.is_some() && r.keep && r.on_disk {
+                            r.note = format!(
+                                "Kept — {} copy{}{}",
+                                if r.keep_overridden {
+                                    "manual override"
+                                } else {
+                                    "best quality"
+                                },
+                                if r.quality.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", r.quality)
+                                },
+                                if errors == 0 {
+                                    "; other copies removed"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                    }
+                    self.log(
+                        if errors > 0 { Level::Warn } else { Level::Ok },
+                        format!("Post-sync duplicate cleanup finished: {summary}. Sonarr/Radarr refresh commands were queued. Dry-Run mode re-enabled."),
+                    );
+                    self.banners.push((
+                        if errors > 0 { Level::Warn } else { Level::Ok },
+                        format!("Duplicate cleanup: {summary}. Affected items were refreshed; full details are in the audit log."),
+                    ));
+                }
                 Msg::ApplyDone => {
                     self.busy = None;
                     self.dry_run = true;
                     let ok = self.rows.iter().filter(|r| r.applied).count();
                     let err = self.rows.iter().filter(|r| r.error.is_some()).count();
-                    self.log(Level::Ok, format!("Apply finished: {ok} done, {err} errors. Dry-Run mode re-enabled."));
+                    self.log(
+                        Level::Ok,
+                        format!(
+                            "Apply finished: {ok} done, {err} errors. Dry-Run mode re-enabled."
+                        ),
+                    );
                     self.banners.push((
                         if err > 0 { Level::Warn } else { Level::Ok },
                         format!("Changes applied: {ok} succeeded, {err} failed. Sonarr/Radarr rescans were requested. Export the audit log to keep a record."),
                     ));
+                    if self.sync_requested {
+                        let relink_err = self
+                            .rows
+                            .iter()
+                            .filter(|r| {
+                                self.in_services(r)
+                                    && r.action == Action::Relink
+                                    && r.error.is_some()
+                            })
+                            .count();
+                        let relink_pending = self
+                            .rows
+                            .iter()
+                            .filter(|r| {
+                                self.in_services(r)
+                                    && r.action == Action::Relink
+                                    && !r.applied
+                                    && r.error.is_none()
+                            })
+                            .count();
+                        if relink_err == 0 && relink_pending == 0 && self.dup_paths_verified() {
+                            self.sync_requested = false;
+                            self.sync_completed_at = Some(chrono::Local::now());
+                            self.view = View::Duplicates;
+                            self.log(Level::Ok, "Library sync complete — active HDD paths verified. Post-sync duplicate cleanup is unlocked once Dry-Run is switched off.");
+                            self.banners.push((Level::Ok, "Sync verified. Review the Duplicates view, switch Dry-Run off and use Delete Duplicates.".into()));
+                        } else {
+                            self.log(Level::Warn, "Library sync is incomplete — resolve relink errors or pending items before deleting duplicates.");
+                        }
+                    }
                 }
             }
         }
     }
 
     fn screenshot_tick(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.shot.clone() else { return };
+        let Some(path) = self.shot.clone() else {
+            return;
+        };
         self.frame += 1;
         ctx.request_repaint();
         if self.frame >= 120 && !self.shot_sent {
@@ -582,68 +1072,215 @@ impl App {
     // ---------- frame chrome
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top")
-            .exact_height(62.0)
-            .frame(Frame::new().fill(HEADER).inner_margin(Margin::symmetric(16, 0)))
+            .frame(
+                Frame::new()
+                    .fill(HEADER)
+                    .inner_margin(Margin::symmetric(14, 7)),
+            )
             .show_separator_line(false)
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::hover());
-                    hat::paint(ui.painter(), r);
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(RichText::new("SortCraft").size(17.0).strong().color(WHITE));
-                        ui.label(RichText::new("Sonarr & Radarr library repair").size(11.0).color(TEXT_DIM));
-                    });
-                    ui.add_space(40.0);
-                    ui.label(RichText::new("🔍").size(16.0).color(WHITE));
-                    let te = ui.add(
-                        egui::TextEdit::singleline(&mut self.filter_text)
-                            .hint_text("Search titles and paths")
-                            .desired_width(260.0)
-                            .frame(false)
-                            .font(FontId::proportional(15.0)),
-                    );
-                    let y = te.rect.bottom() + 3.0;
-                    let lc = if te.has_focus() { NAV_ACTIVE } else { Color32::from_rgb(0x6a, 0x6a, 0x6a) };
-                    ui.painter().hline(te.rect.left()..=te.rect.right(), y, Stroke::new(1.0_f32, lc));
-                    ui.add_space(36.0);
-                    ui.label(RichText::new("Target services").size(12.0).color(TEXT_DIM));
-                    service_toggle(ui, "Sonarr", SONARR, &mut self.cfg.use_sonarr);
-                    service_toggle(ui, "Radarr", RADARR, &mut self.cfg.use_radarr);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("⚙").size(18.0)).frame(false)).on_hover_text("Settings").clicked() {
-                            self.settings_open = true;
-                        }
-                        ui.add_space(8.0);
-                        for s in [Service::Radarr, Service::Sonarr] {
-                            let (col, tip) = match &self.conn[s as usize] {
-                                Some(Ok(v)) => (OK, format!("{} connected — {v}", s.name())),
-                                Some(Err(e)) => (MISSING, format!("{} unreachable — {e}", s.name())),
-                                None if self.demo => (OK, format!("{} — sample data", s.name())),
-                                None if self.cfg.configured(s) => (TEXT_DIM, format!("{} configured, not tested yet", s.name())),
-                                None => (Color32::from_rgb(0x55, 0x55, 0x55), format!("{} not configured", s.name())),
-                            };
-                            let resp = ui.horizontal(|ui| {
-                                ui.label(RichText::new(s.name()).size(12.5).color(service_color(s)));
-                                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                                ui.painter().circle_filled(r.center(), 4.5, col);
-                            });
-                            resp.response.on_hover_text(tip);
-                            ui.add_space(6.0);
-                        }
-                        if self.demo {
-                            badge(ui, "SAMPLE DATA", Color32::from_rgb(0x55, 0x45, 0x8a), false)
-                                .on_hover_text("Showing sample data. Use Settings → Clear sample data to work with your real library.");
-                        }
-                    });
-                });
+                if ui.available_width() >= 1080.0 {
+                    self.top_bar_wide(ui);
+                } else {
+                    self.top_bar_compact(ui);
+                }
             });
     }
 
+    fn zoom_by(&mut self, ctx: &egui::Context, delta: f32) {
+        self.cfg.ui_scale = (self.cfg.ui_scale + delta).clamp(0.75, 1.5);
+        ctx.set_zoom_factor(self.cfg.ui_scale);
+    }
+
+    fn zoom_controls(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if ui
+            .add(egui::Button::new(RichText::new("+").size(14.0)).frame(false))
+            .on_hover_text("Zoom in (Ctrl + / Ctrl + mouse wheel)")
+            .clicked()
+        {
+            self.zoom_by(&ctx, 0.05);
+        }
+        ui.label(
+            RichText::new(format!("{:.0}%", self.cfg.ui_scale * 100.0))
+                .size(11.5)
+                .color(TEXT_DIM),
+        );
+        if ui
+            .add(egui::Button::new(RichText::new("−").size(14.0)).frame(false))
+            .on_hover_text("Zoom out (Ctrl −)")
+            .clicked()
+        {
+            self.zoom_by(&ctx, -0.05);
+        }
+        ui.spacing_mut().item_spacing.x = spacing;
+    }
+
+    fn search_box(&mut self, ui: &mut Ui, width: f32) {
+        ui.label(RichText::new("🔍").size(15.0).color(WHITE));
+        let te = ui.add(
+            egui::TextEdit::singleline(&mut self.filter_text)
+                .hint_text("Search titles and paths")
+                .desired_width(width)
+                .frame(false)
+                .font(FontId::proportional(15.0)),
+        );
+        let y = te.rect.bottom() + 2.0;
+        let lc = if te.has_focus() {
+            NAV_ACTIVE
+        } else {
+            Color32::from_rgb(0x6a, 0x6a, 0x6a)
+        };
+        ui.painter().hline(
+            te.rect.left()..=te.rect.right(),
+            y,
+            Stroke::new(1.0_f32, lc),
+        );
+    }
+
+    fn service_statuses(&self, ui: &mut Ui) {
+        for s in [Service::Radarr, Service::Sonarr] {
+            let (col, tip) = match &self.conn[s as usize] {
+                Some(Ok(v)) => (OK, format!("{} connected — {v}", s.name())),
+                Some(Err(e)) => (MISSING, format!("{} unreachable — {e}", s.name())),
+                None if self.demo => (OK, format!("{} — sample data", s.name())),
+                None if self.cfg.configured(s) => {
+                    (TEXT_DIM, format!("{} configured, not tested yet", s.name()))
+                }
+                None => (
+                    Color32::from_rgb(0x55, 0x55, 0x55),
+                    format!("{} not configured", s.name()),
+                ),
+            };
+            let resp = ui.horizontal(|ui| {
+                ui.label(RichText::new(s.name()).size(12.0).color(service_color(s)));
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, col);
+            });
+            resp.response.on_hover_text(tip);
+            ui.add_space(4.0);
+        }
+        if self.demo {
+            badge(ui, "SAMPLE DATA", Color32::from_rgb(0x55, 0x45, 0x8a), false)
+                .on_hover_text("Showing sample data. Use Settings > Clear sample data to work with your real library.");
+        }
+    }
+
+    fn top_bar_wide(&mut self, ui: &mut Ui) {
+        let show_sub = ui.available_width() >= 1160.0;
+        let show_targets_label = ui.available_width() >= 1280.0;
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(w, 44.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(42.0, 42.0), Sense::hover());
+                hat::paint(ui.painter(), r);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    if !show_sub {
+                        ui.add_space(9.0);
+                    } else {
+                        ui.add_space(3.0);
+                    }
+                    ui.label(RichText::new("SortCraft").size(17.0).strong().color(WHITE));
+                    if show_sub {
+                        ui.label(
+                            RichText::new("Sonarr & Radarr library repair")
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                        );
+                    }
+                });
+                ui.add_space(20.0);
+                self.search_box(ui, 224.0);
+                ui.add_space(16.0);
+                if show_targets_label {
+                    ui.label(RichText::new("Target services").size(12.0).color(TEXT_DIM));
+                }
+                service_toggle(ui, "Sonarr", SONARR, &mut self.cfg.use_sonarr);
+                service_toggle(ui, "Radarr", RADARR, &mut self.cfg.use_radarr);
+                let rem = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(rem.max(0.0), 42.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("⚙").size(18.0)).frame(false))
+                            .on_hover_text("Settings")
+                            .clicked()
+                        {
+                            self.settings_open = true;
+                        }
+                        ui.add_space(4.0);
+                        self.zoom_controls(ui);
+                        ui.add_space(8.0);
+                        self.service_statuses(ui);
+                    },
+                );
+            },
+        );
+    }
+
+    fn top_bar_compact(&mut self, ui: &mut Ui) {
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(egui::vec2(w, 72.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 36.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::hover());
+                    hat::paint(ui.painter(), r);
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("SortCraft").size(16.0).strong().color(WHITE));
+                    ui.add_space(8.0);
+                    let sw = (ui.available_width() - 120.0).clamp(120.0, 420.0);
+                    self.search_box(ui, sw);
+                    let rem = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(rem.max(0.0), 32.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("⚙").size(17.0)).frame(false))
+                                .on_hover_text("Settings")
+                                .clicked()
+                            {
+                                self.settings_open = true;
+                            }
+                            self.zoom_controls(ui);
+                        },
+                    );
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Targets").size(12.0).color(TEXT_DIM));
+                    service_toggle(ui, "Sonarr", SONARR, &mut self.cfg.use_sonarr);
+                    service_toggle(ui, "Radarr", RADARR, &mut self.cfg.use_radarr);
+                    ui.add_space(6.0);
+                    let rem = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(rem.max(0.0), 32.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            self.service_statuses(ui);
+                        },
+                    );
+                },
+            );
+        });
+    }
+
     fn rail(&mut self, ctx: &egui::Context) {
+        let rail_w = (ctx.screen_rect().width() * 0.16).clamp(176.0, 226.0);
+        let compact = rail_w < 205.0;
         egui::SidePanel::left("rail")
-            .exact_width(226.0)
+            .exact_width(rail_w)
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::new().fill(HEADER))
@@ -661,24 +1298,60 @@ impl App {
                         View::Missing => MISSING,
                         _ => RELINK,
                     };
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
+                    let row_h = if compact { 42.0 } else { 46.0 };
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), row_h),
+                        Sense::click(),
+                    );
                     let active = self.view == view;
                     let p = ui.painter();
                     if active {
                         p.rect_filled(rect, 0.0, Color32::from_rgb(0x33, 0x33, 0x33));
-                        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(4.0, rect.height())), 0.0, NAV_ACTIVE);
+                        p.rect_filled(
+                            egui::Rect::from_min_size(rect.min, egui::vec2(4.0, rect.height())),
+                            0.0,
+                            NAV_ACTIVE,
+                        );
                     } else if resp.hovered() {
                         p.rect_filled(rect, 0.0, Color32::from_rgb(0x30, 0x30, 0x30));
                     }
-                    let col = if active { NAV_ACTIVE } else { Color32::from_rgb(0xe1, 0xe1, 0xe1) };
-                    p.text(egui::pos2(rect.left() + 34.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(16.0), col);
-                    p.text(egui::pos2(rect.left() + 56.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(15.5), col);
+                    let col = if active {
+                        NAV_ACTIVE
+                    } else {
+                        Color32::from_rgb(0xe1, 0xe1, 0xe1)
+                    };
+                    let icon_x = if compact { 24.0 } else { 34.0 };
+                    let label_x = if compact { 42.0 } else { 56.0 };
+                    let label_sz = if compact { 13.5 } else { 15.5 };
+                    p.text(
+                        egui::pos2(rect.left() + icon_x, rect.center().y),
+                        Align2::CENTER_CENTER,
+                        icon,
+                        FontId::proportional(if compact { 14.0 } else { 16.0 }),
+                        col,
+                    );
+                    p.text(
+                        egui::pos2(rect.left() + label_x, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(label_sz),
+                        col,
+                    );
                     if count > 0 {
                         let t = count.to_string();
                         let w = 14.0 + 7.0 * t.len() as f32;
-                        let br = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0 - w / 2.0, rect.center().y), egui::vec2(w, 18.0));
+                        let br = egui::Rect::from_center_size(
+                            egui::pos2(rect.right() - 14.0 - w / 2.0, rect.center().y),
+                            egui::vec2(w, 18.0),
+                        );
                         p.rect_filled(br, 3.0, count_col);
-                        p.text(br.center(), Align2::CENTER_CENTER, t, FontId::proportional(11.5), Color32::from_rgb(0x15, 0x15, 0x15));
+                        p.text(
+                            br.center(),
+                            Align2::CENTER_CENTER,
+                            t,
+                            FontId::proportional(11.5),
+                            Color32::from_rgb(0x15, 0x15, 0x15),
+                        );
                     }
                     if resp.clicked() {
                         self.view = view;
@@ -686,52 +1359,91 @@ impl App {
                 }
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(12.0);
-                    Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("SAFETY LOCK").size(11.0).strong().color(TEXT_DIM));
-                            self.gate_list(ui, true);
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("v1.0  •  local only").size(11.0).color(TEXT_DIM));
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(if compact { 12 } else { 16 }, 0))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("SAFETY LOCK")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_DIM),
+                                );
+                                self.gate_list(ui, true);
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "v{}  •  local only",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_DIM),
+                                );
+                            });
                         });
-                    });
                 });
             });
     }
 
-    /// The three conditions that unlock Apply.
+    /// The conditions that unlock Apply / Delete Duplicates.
     fn gate_list(&self, ui: &mut Ui, compact: bool) {
         let gates = [
             (self.gate_backup(), "Fresh DB backups verified"),
             (self.gate_scan(), "Dry-Run scan completed"),
+            (self.post_sync_ready(), "Post-sync paths verified"),
             (!self.dry_run, "Dry-Run mode switched off"),
         ];
-        let sz = if compact { 12.0 } else { 14.0 };
+        let sz = if compact { 11.0 } else { 13.5 };
         for (ok, t) in gates {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(if ok { "✔" } else { "○" }).color(if ok { OK } else { TEXT_DIM }).size(sz));
-                ui.label(RichText::new(t).size(sz).color(if ok { TEXT } else { TEXT_DIM }));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new(if ok { "✔" } else { "○" })
+                        .color(if ok { OK } else { TEXT_DIM })
+                        .size(sz),
+                );
+                ui.label(
+                    RichText::new(t)
+                        .size(sz)
+                        .color(if ok { TEXT } else { TEXT_DIM }),
+                );
             });
         }
     }
 
     fn console(&mut self, ctx: &egui::Context) {
+        let console_h = (ctx.screen_rect().height() * 0.18).clamp(100.0, 180.0);
         egui::TopBottomPanel::bottom("console")
             .resizable(true)
-            .default_height(176.0)
-            .min_height(80.0)
-            .frame(Frame::new().fill(CONSOLE).inner_margin(Margin::symmetric(14, 8)))
+            .default_height(console_h)
+            .min_height(78.0)
+            .frame(
+                Frame::new()
+                    .fill(CONSOLE)
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("▣  Console").strong().color(WHITE));
-                    ui.label(RichText::new("API calls, drive scans and errors").size(12.0).color(TEXT_DIM));
+                    if ui.available_width() > 760.0 {
+                        ui.label(
+                            RichText::new("API calls, drive scans and errors")
+                                .size(12.0)
+                                .color(TEXT_DIM),
+                        );
+                    }
                     if let Some(b) = &self.busy {
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
                         ui.add(egui::Spinner::new().size(14.0));
+                        let pb_w = (ui.available_width() - 210.0).clamp(90.0, 280.0);
                         ui.add(
                             egui::ProgressBar::new(self.progress)
-                                .desired_width(260.0)
+                                .desired_width(pb_w)
                                 .desired_height(14.0)
-                                .text(RichText::new(format!("{b}: {}", self.progress_text)).size(11.0)),
+                                .text(
+                                    RichText::new(format!("{b}: {}", self.progress_text))
+                                        .size(11.0),
+                                ),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -739,7 +1451,11 @@ impl App {
                             self.logs.clear();
                         }
                         if ui.small_button("Copy").clicked() {
-                            let s: String = self.logs.iter().map(|l| format!("{} [{}] {}\n", l.time, l.level.tag(), l.text)).collect();
+                            let s: String = self
+                                .logs
+                                .iter()
+                                .map(|l| format!("{} [{}] {}\n", l.time, l.level.tag(), l.text))
+                                .collect();
                             ui.ctx().copy_text(s);
                         }
                         let errs = self.logs.iter().filter(|l| l.level == Level::Error).count();
@@ -751,110 +1467,190 @@ impl App {
                 ui.add_space(2.0);
                 ui.spacing_mut().interact_size.y = 16.0;
                 ui.spacing_mut().item_spacing.y = 2.0;
-                egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show_rows(ui, 16.0, self.logs.len(), |ui, range| {
-                    for l in &self.logs[range] {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            ui.label(RichText::new(&l.time).monospace().color(Color32::from_rgb(0x6c, 0x6c, 0x6c)));
-                            let c = match l.level {
-                                Level::Info => Color32::from_rgb(0x9a, 0x9a, 0x9a),
-                                Level::Api => SONARR,
-                                Level::Scan => RADARR,
-                                Level::Ok => OK,
-                                Level::Warn => DUP,
-                                Level::Error => MISSING,
-                            };
-                            ui.label(RichText::new(l.level.tag()).monospace().strong().color(c));
-                            let tc = if l.level == Level::Error { Color32::from_rgb(0xff, 0x9a, 0x9a) } else { Color32::from_rgb(0xc8, 0xc8, 0xc8) };
-                            ui.add(egui::Label::new(RichText::new(&l.text).monospace().color(tc)).truncate());
-                        });
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .stick_to_bottom(true)
+                    .show_rows(ui, 16.0, self.logs.len(), |ui, range| {
+                        for l in &self.logs[range] {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.label(
+                                    RichText::new(&l.time)
+                                        .monospace()
+                                        .color(Color32::from_rgb(0x6c, 0x6c, 0x6c)),
+                                );
+                                let c = match l.level {
+                                    Level::Info => Color32::from_rgb(0x9a, 0x9a, 0x9a),
+                                    Level::Api => SONARR,
+                                    Level::Scan => RADARR,
+                                    Level::Ok => OK,
+                                    Level::Warn => DUP,
+                                    Level::Error => MISSING,
+                                };
+                                ui.label(
+                                    RichText::new(l.level.tag()).monospace().strong().color(c),
+                                );
+                                let tc = if l.level == Level::Error {
+                                    Color32::from_rgb(0xff, 0x9a, 0x9a)
+                                } else {
+                                    Color32::from_rgb(0xc8, 0xc8, 0xc8)
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(&l.text).monospace().color(tc))
+                                        .truncate(),
+                                );
+                            });
+                        }
+                    });
             });
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        Frame::new().fill(TOOLBAR).inner_margin(Margin::symmetric(14, 2)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let idle = self.busy.is_none();
-                if tool_button(ui, "💾", "Backup DBs", idle, OK) {
-                    self.start_backup();
-                }
-                if tool_button(ui, "🔍", "Dry-Run Scan", idle, NAV_ACTIVE) {
-                    self.start_scan(After::Nothing);
-                }
-                if tool_button(ui, "🔄", "Sync Libraries to Disk", idle, NAV_ACTIVE) {
-                    if self.gate_scan() {
-                        self.after = After::Sync;
-                        self.finish_after();
-                    } else {
-                        self.start_scan(After::Sync);
-                    }
-                }
-                if tool_button(ui, "📑", "Consolidate Duplicates", idle, DUP) {
-                    if self.gate_scan() {
-                        self.after = After::Consolidate;
-                        self.finish_after();
-                    } else {
-                        self.start_scan(After::Consolidate);
-                    }
-                }
-                if tool_button(ui, "📤", "Export Audit Log", true, NAV_ACTIVE) {
-                    self.export_audit();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let can = self.can_apply();
-                    let n = self.plan().len();
-                    let (fill, text, tcol) = if can {
-                        (OK, format!("✔  Apply Changes ({n})"), Color32::from_rgb(0x10, 0x10, 0x10))
-                    } else {
-                        (Color32::from_rgb(0x3c, 0x3c, 0x3c), "🔒  Apply Changes".to_string(), Color32::from_rgb(0xa8, 0xa8, 0xa8))
-                    };
-                    let btn = egui::Button::new(RichText::new(text).size(14.5).strong().color(tcol))
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, if can { OK } else { Color32::from_rgb(0x55, 0x55, 0x55) }))
-                        .corner_radius(4)
-                        .min_size(egui::vec2(170.0, 36.0))
-                        .sense(if can { Sense::click() } else { Sense::hover() });
-                    let mut resp = ui.add(btn);
-                    if !can {
-                        resp = resp.on_hover_ui(|ui| {
-                            ui.label(RichText::new("Apply is safety-locked until:").strong());
-                            self.gate_list(ui, false);
-                            if n == 0 {
-                                ui.label(RichText::new("…and at least one row is selected with a change action.").color(TEXT_DIM));
-                            }
-                        });
-                    }
-                    if can && resp.clicked() {
-                        self.confirm_open = true;
-                        self.confirm_text.clear();
-                        self.confirm_delete_ok = false;
-                    }
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            let was = self.dry_run;
-                            toggle_switch(ui, &mut self.dry_run, NAV_ACTIVE)
-                                .on_hover_text("While Dry-Run is on, nothing on disk or in Sonarr/Radarr can be changed.");
-                            ui.label(RichText::new("Dry-Run").strong().color(if self.dry_run { NAV_ACTIVE } else { TEXT_DIM }));
-                            if was != self.dry_run {
-                                let msg = if self.dry_run {
-                                    "Dry-Run mode ON — changes locked."
-                                } else {
-                                    "Dry-Run mode OFF — Apply can be armed once backups and a scan are complete."
-                                };
-                                self.log(Level::Info, msg);
-                            }
-                        });
-                        let (t, c) = if self.dry_run { ("Preview only — nothing changes", TEXT_DIM) } else { ("Armed — changes possible", DUP) };
-                        ui.label(RichText::new(t).size(11.0).color(c));
+        Frame::new()
+            .fill(TOOLBAR)
+            .inner_margin(Margin::symmetric(14, 2))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if ui.available_width() >= 1030.0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        self.toolbar_tools(ui);
+                        self.toolbar_actions(ui);
                     });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        self.toolbar_tools(ui);
+                    });
+                    ui.add_space(1.0);
+                    self.toolbar_actions(ui);
+                }
+            });
+    }
+
+    fn toolbar_tools(&mut self, ui: &mut Ui) {
+        let idle = self.busy.is_none();
+        if tool_button(
+            ui,
+            "💾",
+            "Backup DBs",
+            idle,
+            OK,
+            "Verify and create timestamped copies of sonarr.db and radarr.db",
+        ) {
+            self.start_backup();
+        }
+        if tool_button(
+            ui,
+            "🔍",
+            "Dry-Run Scan",
+            idle,
+            NAV_ACTIVE,
+            "Scan Sonarr/Radarr and the selected drives without changing anything",
+        ) {
+            self.start_scan(After::Nothing);
+        }
+        if tool_button(
+            ui,
+            "🔄",
+            "Sync Libraries to Disk",
+            idle,
+            NAV_ACTIVE,
+            "Match library entries to files on disk. Apply the relinks to complete the sync before deleting duplicates",
+        ) {
+            self.sync_requested = true;
+            if self.gate_scan() {
+                self.after = After::Sync;
+                self.finish_after();
+            } else {
+                self.start_scan(After::Sync);
+            }
+        }
+        if tool_button(
+            ui,
+            "📑",
+            "Consolidate Duplicates",
+            idle,
+            DUP,
+            "Re-rank duplicate groups with the current retention rules",
+        ) {
+            if self.gate_scan() {
+                self.after = After::Consolidate;
+                self.finish_after();
+            } else {
+                self.start_scan(After::Consolidate);
+            }
+        }
+        let can_del = self.can_delete_duplicates();
+        let del_tip = self.delete_block_reason();
+        if tool_button(
+            ui,
+            "🗑",
+            "Delete Duplicates",
+            can_del,
+            MISSING,
+            &format!("{del_tip} Post-sync cleanup previews exact files and reclaimed space, then asks for confirmation."),
+        ) {
+            self.confirm_perm_open = true;
+            self.confirm_perm_text.clear();
+            self.confirm_perm_ok = false;
+        }
+        if tool_button(ui, "📤", "Export Audit Log", true, NAV_ACTIVE, "Export every backup, relink, override, deletion, rescan and reclaimed-space total as JSON or CSV") {
+            self.export_audit();
+        }
+    }
+
+    fn toolbar_actions(&mut self, ui: &mut Ui) {
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(egui::vec2(w.max(0.0), 54.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let can = self.can_apply();
+            let n = self.plan().len();
+            let (fill, text, tcol) = if can {
+                (OK, format!("✔  Apply Changes ({n})"), Color32::from_rgb(0x10, 0x10, 0x10))
+            } else {
+                (Color32::from_rgb(0x3c, 0x3c, 0x3c), "🔒  Apply Changes".to_string(), Color32::from_rgb(0xa8, 0xa8, 0xa8))
+            };
+            let btn = egui::Button::new(RichText::new(text).size(14.5).strong().color(tcol))
+                .fill(fill)
+                .stroke(Stroke::new(1.0_f32, if can { OK } else { Color32::from_rgb(0x55, 0x55, 0x55) }))
+                .corner_radius(4)
+                .min_size(egui::vec2(166.0, 36.0))
+                .sense(if can { Sense::click() } else { Sense::hover() });
+            let mut resp = ui.add(btn);
+            if !can {
+                resp = resp.on_hover_ui(|ui| {
+                    ui.label(RichText::new("Apply is safety-locked until:").strong());
+                    self.gate_list(ui, false);
+                    if n == 0 {
+                        ui.label(RichText::new("…and at least one row is selected with a change action.").color(TEXT_DIM));
+                    }
                 });
+            }
+            if can && resp.clicked() {
+                self.confirm_open = true;
+                self.confirm_text.clear();
+                self.confirm_delete_ok = false;
+            }
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let was = self.dry_run;
+                    toggle_switch(ui, &mut self.dry_run, NAV_ACTIVE)
+                        .on_hover_text("While Dry-Run is on, nothing on disk or in Sonarr/Radarr can be changed.");
+                    ui.label(RichText::new("Dry-Run").strong().color(if self.dry_run { NAV_ACTIVE } else { TEXT_DIM }));
+                    if was != self.dry_run {
+                        let msg = if self.dry_run {
+                            "Dry-Run mode ON — changes locked."
+                        } else {
+                            "Dry-Run mode OFF — Apply and Delete Duplicates can be armed once backups, scan and sync are complete."
+                        };
+                        self.log(Level::Info, msg);
+                    }
+                });
+                let (t, c) = if self.dry_run { ("Preview only — nothing changes", TEXT_DIM) } else { ("Armed — changes possible", DUP) };
+                ui.label(RichText::new(t).size(11.0).color(c));
             });
         });
     }
@@ -887,13 +1683,28 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep the persisted UI scale in sync with egui's built-in Ctrl +/-/0 zoom.
+        if self.shot.is_some() {
+            ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 86_400.0);
+        }
+        let built_in = ctx.zoom_factor();
+        if (built_in - self.cfg.ui_scale).abs() > 0.002 {
+            let z = built_in.clamp(0.75, 1.5);
+            self.cfg.ui_scale = z;
+            if (z - built_in).abs() > 0.002 {
+                ctx.set_zoom_factor(z);
+            }
+        }
         self.pump();
         if self.shot.is_none() && self.audit.len() != self.audit_saved {
             match ops::save_audit(&self.audit) {
                 Ok(_) => self.audit_saved = self.audit.len(),
                 Err(e) => {
                     self.audit_saved = self.audit.len();
-                    self.log(Level::Warn, format!("Could not save the automatic audit log: {e}"));
+                    self.log(
+                        Level::Warn,
+                        format!("Could not save the automatic audit log: {e}"),
+                    );
                 }
             }
         }

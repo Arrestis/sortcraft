@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
-const VIDEO_EXT: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "m2ts", "wmv", "mov", "mpg", "mpeg", "webm", "flv"];
+const VIDEO_EXT: &[&str] = &[
+    "mkv", "mp4", "avi", "m4v", "ts", "m2ts", "wmv", "mov", "mpg", "mpeg", "webm", "flv",
+];
 
 pub fn norm(s: &str) -> String {
     let mut out = String::new();
@@ -147,6 +149,26 @@ pub fn quality_from_name(name: &str) -> String {
     }
 }
 
+/// Quality source rank used when a service does not report a numeric quality id.
+pub fn quality_source_rank(q: &str) -> i32 {
+    let l = q.to_lowercase();
+    if l.contains("remux") {
+        60
+    } else if l.contains("bluray") || l.contains("blu-ray") || l.contains("bdrip") {
+        50
+    } else if l.contains("web-dl") || l.contains("webdl") {
+        40
+    } else if l.contains("webrip") || l.contains("web") {
+        30
+    } else if l.contains("hdtv") {
+        20
+    } else if l.contains("dvd") || l.contains("sdtv") {
+        10
+    } else {
+        0
+    }
+}
+
 fn res_from_quality(q: &str) -> i32 {
     let r = parse_res(q);
     if r == 0 && q.to_lowercase().contains("sd") {
@@ -164,6 +186,7 @@ struct DiskFile {
     movie_keys: Vec<(String, i32)>,
     res: i32,
     quality: String,
+    quality_rank: i32,
 }
 
 /// Every plausible (title, year) split, so titles that contain a year-like number
@@ -182,8 +205,14 @@ fn title_years(stem: &str) -> Vec<(String, i32)> {
 
 fn analyse(path: &Path, size: u64) -> DiskFile {
     let ps = path.to_string_lossy().to_string();
-    let file = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let file = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     let se = parse_se(&file);
     let mut series_cands = vec![];
     let push = |v: &mut Vec<String>, n: String| {
@@ -212,6 +241,7 @@ fn analyse(path: &Path, size: u64) -> DiskFile {
             }
         }
     }
+    let quality = quality_from_name(&file);
     DiskFile {
         path: ps,
         size,
@@ -219,7 +249,8 @@ fn analyse(path: &Path, size: u64) -> DiskFile {
         series_cands,
         movie_keys,
         res: parse_res(&file),
-        quality: quality_from_name(&file),
+        quality_rank: quality_source_rank(&quality),
+        quality,
     }
 }
 
@@ -230,29 +261,46 @@ fn walk_drives(cfg: &Config, tx: &Tx) -> (Vec<DiskFile>, Vec<DriveInfo>, Vec<(Le
     let q = pkey(&cfg.quarantine_dir);
     let total = cfg.drives.len().max(1);
     for (di, d) in cfg.drives.iter().enumerate() {
-        let mut info = DriveInfo { path: d.clone(), ..Default::default() };
+        let mut info = DriveInfo {
+            path: d.clone(),
+            ..Default::default()
+        };
         let root = Path::new(d);
         if !root.exists() {
             info.error = Some("Drive or folder is offline / not found".into());
             tx.log(Level::Error, format!("Drive {d} is offline — skipped"));
-            banners.push((Level::Warn, format!("Drive {d} is offline or unplugged. Entries on it are reported as Missing.")));
+            banners.push((
+                Level::Warn,
+                format!(
+                    "Drive {d} is offline or unplugged. Entries on it are reported as Missing."
+                ),
+            ));
             infos.push(info);
             continue;
         }
         info.online = true;
         tx.log(Level::Scan, format!("Scanning {d} for video files…"));
         let mut errors = 0usize;
-        let walker = walkdir::WalkDir::new(root).follow_links(false).into_iter().filter_entry(|e| {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            !(n == "$recycle.bin" || n == "system volume information" || (!q.is_empty() && pkey(&e.path().to_string_lossy()) == q))
-        });
+        let walker = walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                !(n == "$recycle.bin"
+                    || n == "system volume information"
+                    || (!q.is_empty() && pkey(&e.path().to_string_lossy()) == q))
+            });
         for entry in walker {
             match entry {
                 Ok(e) => {
                     if !e.file_type().is_file() {
                         continue;
                     }
-                    let ext = e.path().extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    let ext = e
+                        .path()
+                        .extension()
+                        .map(|x| x.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
                     if !VIDEO_EXT.contains(&ext.as_str()) {
                         continue;
                     }
@@ -283,7 +331,8 @@ fn walk_drives(cfg: &Config, tx: &Tx) -> (Vec<DiskFile>, Vec<DriveInfo>, Vec<(Le
             }
         }
         if !root.exists() {
-            let msg = format!("Drive {d} disconnected during the scan — results for it are incomplete");
+            let msg =
+                format!("Drive {d} disconnected during the scan — results for it are incomplete");
             tx.log(Level::Error, msg.clone());
             banners.push((Level::Error, msg.clone()));
             info.online = false;
@@ -291,7 +340,14 @@ fn walk_drives(cfg: &Config, tx: &Tx) -> (Vec<DiskFile>, Vec<DriveInfo>, Vec<(Le
         } else if errors > 0 {
             info.error = Some(format!("{errors} folders could not be read"));
         }
-        tx.log(Level::Scan, format!("{d}: {} video files, {}", info.files, human_size(info.bytes)));
+        tx.log(
+            Level::Scan,
+            format!(
+                "{d}: {} video files, {}",
+                info.files,
+                human_size(info.bytes)
+            ),
+        );
         infos.push(info);
     }
     (files, infos, banners)
@@ -312,6 +368,7 @@ struct LEpFile {
     path: String,
     size: u64,
     quality: String,
+    quality_rank: i32,
 }
 struct LEp {
     series_id: i64,
@@ -324,16 +381,70 @@ struct LMovie {
     year: i32,
     path: String,
     norm: String,
-    file: Option<(i64, String, u64, String)>,
+    file: Option<(i64, String, u64, String, i32)>,
 }
 
 fn qname(v: &Value) -> String {
-    v["quality"]["quality"]["name"].as_str().unwrap_or("Unknown").to_string()
+    v["quality"]["quality"]["name"]
+        .as_str()
+        .unwrap_or("Unknown")
+        .to_string()
+}
+
+fn qrank(v: &Value) -> i32 {
+    let id = v["quality"]["quality"]["id"].as_i64().unwrap_or(0) as i32;
+    if id > 0 {
+        id
+    } else {
+        quality_source_rank(&qname(v))
+    }
+}
+
+/// Maps each quality name to its position in the Sonarr/Radarr quality profiles.
+/// Earlier entries in a profile rank higher; the numeric quality id breaks ties.
+fn profile_ranks(v: &Value) -> HashMap<String, i32> {
+    let mut map: HashMap<String, i32> = HashMap::new();
+    let Some(profiles) = v.as_array() else {
+        return map;
+    };
+    for p in profiles {
+        let mut pos = 0i32;
+        let mut add = |name: &str, id: i32, pos: i32| {
+            let rank = (1000 - pos).max(1) * 100 + id;
+            map.entry(name.to_string())
+                .and_modify(|e| *e = (*e).max(rank))
+                .or_insert(rank);
+        };
+        for item in p["items"].as_array().into_iter().flatten() {
+            let nested = item["items"].as_array();
+            let has_nested = nested.map(|s| !s.is_empty()).unwrap_or(false);
+            if has_nested {
+                for sub in nested.unwrap() {
+                    if let Some(name) = sub["quality"]["name"].as_str() {
+                        add(name, sub["quality"]["id"].as_i64().unwrap_or(0) as i32, pos);
+                    }
+                    pos += 1;
+                }
+            } else if let Some(name) = item["quality"]["name"].as_str() {
+                add(
+                    name,
+                    item["quality"]["id"].as_i64().unwrap_or(0) as i32,
+                    pos,
+                );
+                pos += 1;
+            }
+        }
+    }
+    map
 }
 
 fn roots(v: &Value) -> Vec<String> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|r| r["path"].as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["path"].as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -368,7 +479,10 @@ fn series_folder(file: &str, series_norm: &str) -> String {
         }
     }
     let parent = p.parent().unwrap_or(p);
-    let pn = parent.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let pn = parent
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     if pn.starts_with("season") || pn == "specials" {
         parent.parent().unwrap_or(parent).to_string_lossy().into()
     } else {
@@ -377,7 +491,10 @@ fn series_folder(file: &str, series_norm: &str) -> String {
 }
 
 fn movie_folder(file: &str) -> String {
-    Path::new(file).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    Path::new(file)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 fn missing_note(path: &str) -> String {
@@ -401,14 +518,24 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
     if use_s {
         tx.send(Msg::Progress(0.02, "Fetching Sonarr library…".into()));
         if !cfg.configured(Service::Sonarr) {
-            banners.push((Level::Warn, "Sonarr is selected but has no URL / API key — open Settings.".into()));
+            banners.push((
+                Level::Warn,
+                "Sonarr is selected but has no URL / API key — open Settings.".into(),
+            ));
         } else {
             let c = Client::new(Service::Sonarr, &cfg.sonarr_url, &cfg.sonarr_key);
             match c.get("series", &tx) {
                 Err(e) => banners.push((Level::Error, format!("Sonarr API unreachable: {e}"))),
                 Ok(list) => {
                     s_ok = true;
-                    counts.sonarr_roots = c.get("rootfolder", &tx).map(|v| roots(&v)).unwrap_or_default();
+                    counts.sonarr_roots = c
+                        .get("rootfolder", &tx)
+                        .map(|v| roots(&v))
+                        .unwrap_or_default();
+                    let s_qmap = c
+                        .get("qualityprofile", &tx)
+                        .map(|v| profile_ranks(&v))
+                        .unwrap_or_default();
                     let arr = list.as_array().cloned().unwrap_or_default();
                     let now = chrono::Utc::now().to_rfc3339();
                     for (i, s) in arr.iter().enumerate() {
@@ -428,19 +555,37 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
                                     file_eps.entry(fid).or_insert((sn, en));
                                 } else if e["monitored"].as_bool().unwrap_or(false)
                                     && sn > 0
-                                    && e["airDateUtc"].as_str().map(|d| d < now.as_str()).unwrap_or(false)
+                                    && e["airDateUtc"]
+                                        .as_str()
+                                        .map(|d| d < now.as_str())
+                                        .unwrap_or(false)
                                 {
-                                    missing_eps.push(LEp { series_id: id, season: sn, ep: en });
+                                    missing_eps.push(LEp {
+                                        series_id: id,
+                                        season: sn,
+                                        ep: en,
+                                    });
                                 }
                             }
                         }
                         if let Ok(files) = c.get(&format!("episodefile?seriesId={id}"), &tx) {
                             for f in files.as_array().cloned().unwrap_or_default() {
                                 let fid = f["id"].as_i64().unwrap_or(0);
-                                let (sn, en) = file_eps.get(&fid).cloned().unwrap_or((f["seasonNumber"].as_i64().unwrap_or(0) as i32, 0));
-                                let path = f["path"].as_str().map(String::from).unwrap_or_else(|| {
-                                    format!("{}\\{}", s["path"].as_str().unwrap_or(""), f["relativePath"].as_str().unwrap_or(""))
-                                });
+                                let (sn, en) = file_eps
+                                    .get(&fid)
+                                    .cloned()
+                                    .unwrap_or((f["seasonNumber"].as_i64().unwrap_or(0) as i32, 0));
+                                let path =
+                                    f["path"].as_str().map(String::from).unwrap_or_else(|| {
+                                        format!(
+                                            "{}\\{}",
+                                            s["path"].as_str().unwrap_or(""),
+                                            f["relativePath"].as_str().unwrap_or("")
+                                        )
+                                    });
+                                let quality = qname(&f);
+                                let quality_rank =
+                                    s_qmap.get(&quality).copied().unwrap_or_else(|| qrank(&f));
                                 efiles.push(LEpFile {
                                     series_id: id,
                                     season: sn,
@@ -448,7 +593,8 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
                                     file_id: fid,
                                     path,
                                     size: f["size"].as_u64().unwrap_or(0),
-                                    quality: qname(&f),
+                                    quality,
+                                    quality_rank,
                                 });
                             }
                         }
@@ -462,7 +608,15 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
                     }
                     counts.series = series.len();
                     counts.episode_files = efiles.len();
-                    tx.log(Level::Ok, format!("Sonarr: {} series, {} episode files, {} root folders", series.len(), efiles.len(), counts.sonarr_roots.len()));
+                    tx.log(
+                        Level::Ok,
+                        format!(
+                            "Sonarr: {} series, {} episode files, {} root folders",
+                            series.len(),
+                            efiles.len(),
+                            counts.sonarr_roots.len()
+                        ),
+                    );
                 }
             }
         }
@@ -472,24 +626,49 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
     if use_r {
         tx.send(Msg::Progress(0.22, "Fetching Radarr library…".into()));
         if !cfg.configured(Service::Radarr) {
-            banners.push((Level::Warn, "Radarr is selected but has no URL / API key — open Settings.".into()));
+            banners.push((
+                Level::Warn,
+                "Radarr is selected but has no URL / API key — open Settings.".into(),
+            ));
         } else {
             let c = Client::new(Service::Radarr, &cfg.radarr_url, &cfg.radarr_key);
             match c.get("movie", &tx) {
                 Err(e) => banners.push((Level::Error, format!("Radarr API unreachable: {e}"))),
                 Ok(list) => {
                     r_ok = true;
-                    counts.radarr_roots = c.get("rootfolder", &tx).map(|v| roots(&v)).unwrap_or_default();
+                    counts.radarr_roots = c
+                        .get("rootfolder", &tx)
+                        .map(|v| roots(&v))
+                        .unwrap_or_default();
+                    let r_qmap = c
+                        .get("qualityprofile", &tx)
+                        .map(|v| profile_ranks(&v))
+                        .unwrap_or_default();
                     for m in list.as_array().cloned().unwrap_or_default() {
                         let title = m["title"].as_str().unwrap_or("?").to_string();
                         let mpath = m["path"].as_str().unwrap_or("").to_string();
-                        let file = if m["hasFile"].as_bool().unwrap_or(false) || m["movieFile"].is_object() {
+                        let file = if m["hasFile"].as_bool().unwrap_or(false)
+                            || m["movieFile"].is_object()
+                        {
                             let f = &m["movieFile"];
                             if f.is_object() {
                                 let p = f["path"].as_str().map(String::from).unwrap_or_else(|| {
-                                    format!("{}\\{}", mpath, f["relativePath"].as_str().unwrap_or(""))
+                                    format!(
+                                        "{}\\{}",
+                                        mpath,
+                                        f["relativePath"].as_str().unwrap_or("")
+                                    )
                                 });
-                                Some((f["id"].as_i64().unwrap_or(0), p, f["size"].as_u64().unwrap_or(0), qname(f)))
+                                let quality = qname(f);
+                                let quality_rank =
+                                    r_qmap.get(&quality).copied().unwrap_or_else(|| qrank(f));
+                                Some((
+                                    f["id"].as_i64().unwrap_or(0),
+                                    p,
+                                    f["size"].as_u64().unwrap_or(0),
+                                    quality,
+                                    quality_rank,
+                                ))
                             } else {
                                 None
                             }
@@ -507,7 +686,15 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
                     }
                     counts.movies = movies.len();
                     counts.movie_files = movies.iter().filter(|m| m.file.is_some()).count();
-                    tx.log(Level::Ok, format!("Radarr: {} movies, {} movie files, {} root folders", counts.movies, counts.movie_files, counts.radarr_roots.len()));
+                    tx.log(
+                        Level::Ok,
+                        format!(
+                            "Radarr: {} movies, {} movie files, {} root folders",
+                            counts.movies,
+                            counts.movie_files,
+                            counts.radarr_roots.len()
+                        ),
+                    );
                 }
             }
         }
@@ -517,17 +704,28 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         if banners.is_empty() {
             return Err("No service selected.".into());
         }
-        return Err(banners.iter().map(|b| b.1.clone()).collect::<Vec<_>>().join("  •  "));
+        return Err(banners
+            .iter()
+            .map(|b| b.1.clone())
+            .collect::<Vec<_>>()
+            .join("  •  "));
     }
 
     // ---- 2. Drives
     if cfg.drives.is_empty() {
-        banners.push((Level::Warn, "No HDD drives/folders selected — add them in Settings to find relocated files.".into()));
+        banners.push((
+            Level::Warn,
+            "No HDD drives/folders selected — add them in Settings to find relocated files.".into(),
+        ));
     }
     tx.send(Msg::Progress(0.35, "Scanning drives…".into()));
     let (disk, drives, dbanners) = walk_drives(&cfg, &tx);
     banners.extend(dbanners);
-    let interrupted: Vec<String> = drives.iter().filter(|d| d.error.as_deref() == Some("Disconnected mid-scan")).map(|d| d.path.clone()).collect();
+    let interrupted: Vec<String> = drives
+        .iter()
+        .filter(|d| d.error.as_deref() == Some("Disconnected mid-scan"))
+        .map(|d| d.path.clone())
+        .collect();
 
     // ---- 3. Matching
     tx.send(Msg::Progress(0.8, "Matching files to library…".into()));
@@ -553,7 +751,8 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
     }
     let sid: HashMap<i64, &LSeries> = series.iter().map(|s| (s.id, s)).collect();
     let mut rows: Vec<Row> = vec![];
-    let in_roots = |p: &str, roots: &[String]| roots.is_empty() || roots.iter().any(|r| path_under(p, r));
+    let in_roots =
+        |p: &str, roots: &[String]| roots.is_empty() || roots.iter().any(|r| path_under(p, r));
 
     // build rows for one library item given the DB file (optional) and disk candidates
     struct Item<'a> {
@@ -562,7 +761,7 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         detail: String,
         item_id: i64,
         item_path: String,
-        file: Option<(i64, &'a str, u64, &'a str)>,
+        file: Option<(i64, &'a str, u64, &'a str, i32)>,
         cands: Vec<usize>,
         group: String,
         folder: Box<dyn Fn(&str) -> String + 'a>,
@@ -573,34 +772,48 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         base.item_id = it.item_id;
         base.item_path = it.item_path.clone();
         let cur_exists = it.file.map(|f| Path::new(f.1).exists()).unwrap_or(false);
-        if let Some((fid, p, size, q)) = it.file {
+        if let Some((fid, p, size, q, qr)) = it.file {
             base.file_id = Some(fid);
             base.current_path = p.to_string();
             base.size = size;
             base.quality = q.to_string();
             base.res = res_from_quality(q);
+            base.quality_rank = qr;
         } else {
             base.current_path = "(no file in library)".into();
         }
         let cur_key = pkey(&base.current_path);
-        let mut cands: Vec<(String, u64, String, i32)> = vec![];
+        let mut cands: Vec<(String, u64, String, i32, i32)> = vec![];
         if cur_exists {
-            cands.push((base.current_path.clone(), base.size, base.quality.clone(), base.res));
+            cands.push((
+                base.current_path.clone(),
+                base.size,
+                base.quality.clone(),
+                base.res,
+                base.quality_rank,
+            ));
         }
         for &i in &it.cands {
             let d = &disk[i];
             if pkey(&d.path) != cur_key && !cands.iter().any(|c| pkey(&c.0) == pkey(&d.path)) {
-                cands.push((d.path.clone(), d.size, d.quality.clone(), d.res));
+                cands.push((
+                    d.path.clone(),
+                    d.size,
+                    d.quality.clone(),
+                    d.res,
+                    d.quality_rank,
+                ));
             }
         }
         if cands.len() > 1 {
-            for (p, size, q, res) in cands {
+            for (p, size, q, res, qr) in cands {
                 let mut r = base.clone();
                 r.status = Status::Duplicate;
                 r.on_disk = true;
                 r.size = size;
                 r.quality = q;
                 r.res = res;
+                r.quality_rank = qr;
                 r.new_item_path = Some((it.folder)(&p));
                 r.hash = quick_hash(&p, size);
                 r.found_path = Some(p);
@@ -617,14 +830,17 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
                 r.note = "File present at library path".into();
             }
             rows.push(r);
-        } else if let Some((p, size, q, res)) = cands.pop() {
+        } else if let Some((p, size, q, res, qr)) = cands.pop() {
             let mut r = base;
             r.status = Status::Relink;
             r.on_disk = true;
             if r.size > 0 && r.size == size {
                 r.note = "Matched by title + episode/year, size identical".into();
             } else if r.size > 0 {
-                r.note = format!("Matched by title + episode/year (size differs: {})", human_size(size));
+                r.note = format!(
+                    "Matched by title + episode/year (size differs: {})",
+                    human_size(size)
+                );
             } else {
                 r.note = "Found on disk but not imported".into();
             }
@@ -632,6 +848,9 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
             if r.quality.is_empty() {
                 r.quality = q;
                 r.res = res;
+            }
+            if r.quality_rank == 0 {
+                r.quality_rank = qr;
             }
             r.new_item_path = Some((it.folder)(&p));
             r.found_path = Some(p);
@@ -648,8 +867,13 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
     };
 
     for f in &efiles {
-        let Some(s) = sid.get(&f.series_id) else { continue };
-        let cands = ep_index.get(&(s.norm.clone(), f.season, f.ep)).cloned().unwrap_or_default();
+        let Some(s) = sid.get(&f.series_id) else {
+            continue;
+        };
+        let cands = ep_index
+            .get(&(s.norm.clone(), f.season, f.ep))
+            .cloned()
+            .unwrap_or_default();
         let sn = s.norm.clone();
         emit(
             Item {
@@ -658,7 +882,7 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
                 detail: format!("S{:02}E{:02}", f.season, f.ep),
                 item_id: s.id,
                 item_path: s.path.clone(),
-                file: Some((f.file_id, &f.path, f.size, &f.quality)),
+                file: Some((f.file_id, &f.path, f.size, &f.quality, f.quality_rank)),
                 cands,
                 group: format!("S{}-{}-{}", s.id, f.season, f.ep),
                 folder: Box::new(move |p| series_folder(p, &sn)),
@@ -668,8 +892,12 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         );
     }
     for e in &missing_eps {
-        let Some(s) = sid.get(&e.series_id) else { continue };
-        let Some(cands) = ep_index.get(&(s.norm.clone(), e.season, e.ep)).cloned() else { continue };
+        let Some(s) = sid.get(&e.series_id) else {
+            continue;
+        };
+        let Some(cands) = ep_index.get(&(s.norm.clone(), e.season, e.ep)).cloned() else {
+            continue;
+        };
         let sn = s.norm.clone();
         emit(
             Item {
@@ -688,7 +916,10 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         );
     }
     for m in &movies {
-        let mut cands = mv_index.get(&(m.norm.clone(), m.year)).cloned().unwrap_or_default();
+        let mut cands = mv_index
+            .get(&(m.norm.clone(), m.year))
+            .cloned()
+            .unwrap_or_default();
         if cands.is_empty() {
             if let Some(n) = strip_year(&m.norm) {
                 cands = mv_index.get(&(n, m.year)).cloned().unwrap_or_default();
@@ -701,10 +932,17 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
             Item {
                 service: Service::Radarr,
                 title: m.title.clone(),
-                detail: if m.year > 0 { format!("({})", m.year) } else { String::new() },
+                detail: if m.year > 0 {
+                    format!("({})", m.year)
+                } else {
+                    String::new()
+                },
                 item_id: m.id,
                 item_path: m.path.clone(),
-                file: m.file.as_ref().map(|f| (f.0, f.1.as_str(), f.2, f.3.as_str())),
+                file: m
+                    .file
+                    .as_ref()
+                    .map(|f| (f.0, f.1.as_str(), f.2, f.3.as_str(), f.4)),
                 cands,
                 group: format!("M{}", m.id),
                 folder: Box::new(movie_folder),
@@ -720,14 +958,21 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         seen_s.entry((s.norm.clone(), s.year)).or_default().push(s);
     }
     for group in seen_s.values().filter(|g| g.len() > 1) {
-        let ids = group.iter().map(|s| s.id.to_string()).collect::<Vec<_>>().join(", ");
+        let ids = group
+            .iter()
+            .map(|s| s.id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         for s in group {
             let mut r = Row::new(Service::Sonarr, &s.title, "series entry");
             r.status = Status::Duplicate;
             r.current_path = s.path.clone();
             r.item_id = s.id;
             r.action = Action::ManualReview;
-            r.note = format!("Series added {} times (ids {ids}) — remove the extra entries in Sonarr", group.len());
+            r.note = format!(
+                "Series added {} times (ids {ids}) — remove the extra entries in Sonarr",
+                group.len()
+            );
             rows.push(r);
         }
     }
@@ -736,14 +981,21 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         seen_m.entry((m.norm.clone(), m.year)).or_default().push(m);
     }
     for group in seen_m.values().filter(|g| g.len() > 1) {
-        let ids = group.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ");
+        let ids = group
+            .iter()
+            .map(|m| m.id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         for m in group {
             let mut r = Row::new(Service::Radarr, &m.title, &format!("({})", m.year));
             r.status = Status::Duplicate;
             r.current_path = m.path.clone();
             r.item_id = m.id;
             r.action = Action::ManualReview;
-            r.note = format!("Movie added {} times (ids {ids}) — remove the extra entries in Radarr", group.len());
+            r.note = format!(
+                "Movie added {} times (ids {ids}) — remove the extra entries in Radarr",
+                group.len()
+            );
             rows.push(r);
         }
     }
@@ -751,7 +1003,12 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
     finalize(&mut rows, &interrupted);
     consolidate(&mut rows, &cfg.rules);
     tx.send(Msg::Progress(1.0, "Scan complete".into()));
-    Ok(ScanOutput { rows, drives, counts, banners })
+    Ok(ScanOutput {
+        rows,
+        drives,
+        counts,
+        banners,
+    })
 }
 
 /// Conflicting relink targets and drives that vanished mid-scan.
@@ -760,15 +1017,25 @@ pub fn finalize(rows: &mut [Row], interrupted: &[String]) {
     for r in rows.iter() {
         if r.status == Status::Relink {
             if let Some(p) = &r.new_item_path {
-                targets.entry((r.service, r.item_id)).or_default().insert(pkey(p));
+                targets
+                    .entry((r.service, r.item_id))
+                    .or_default()
+                    .insert(pkey(p));
             }
         }
     }
     for r in rows.iter_mut() {
-        if r.status == Status::Relink && targets.get(&(r.service, r.item_id)).map(|s| s.len() > 1).unwrap_or(false) {
+        if r.status == Status::Relink
+            && targets
+                .get(&(r.service, r.item_id))
+                .map(|s| s.len() > 1)
+                .unwrap_or(false)
+        {
             r.action = Action::ManualReview;
             r.selected = false;
-            r.note = "Episodes of this series were found in more than one folder — pick one manually".into();
+            r.note =
+                "Episodes of this series were found in more than one folder — pick one manually"
+                    .into();
         }
         for d in interrupted {
             if path_under(r.target_file(), d) || path_under(&r.current_path, d) {
@@ -785,15 +1052,47 @@ mod tests {
     use super::*;
     #[test]
     fn parsing() {
-        assert_eq!(parse_se("Show.Name.S01E17.720p.mkv").map(|x| (x.0, x.1)), Some((1, 17)));
-        assert_eq!(parse_se("Show Name - 3x05 - Title.mkv").map(|x| (x.0, x.1)), Some((3, 5)));
+        assert_eq!(
+            parse_se("Show.Name.S01E17.720p.mkv").map(|x| (x.0, x.1)),
+            Some((1, 17))
+        );
+        assert_eq!(
+            parse_se("Show Name - 3x05 - Title.mkv").map(|x| (x.0, x.1)),
+            Some((3, 5))
+        );
         assert_eq!(parse_se("Movie.2019.1080p.mkv"), None);
         assert_eq!(norm("The Grey's Anatomy & Co."), "greys anatomy and co");
-        assert!(title_years("Glass.Meridian.2019.1080p.BluRay").contains(&("glass meridian".to_string(), 2019)));
-        assert!(title_years("Blade.Runner.2049.2017.1080p.BluRay").contains(&("blade runner 2049".to_string(), 2017)));
-        let f = analyse(Path::new(r"E:\TV\Harbor Lights (2020)\Season 01\Harbor.Lights.S01E02.1080p.WEB-DL.mkv"), 5);
+        assert!(title_years("Glass.Meridian.2019.1080p.BluRay")
+            .contains(&("glass meridian".to_string(), 2019)));
+        assert!(title_years("Blade.Runner.2049.2017.1080p.BluRay")
+            .contains(&("blade runner 2049".to_string(), 2017)));
+        let f = analyse(
+            Path::new(
+                r"E:\TV\Harbor Lights (2020)\Season 01\Harbor.Lights.S01E02.1080p.WEB-DL.mkv",
+            ),
+            5,
+        );
         assert!(f.series_cands.contains(&"harbor lights".to_string()));
-        assert_eq!(series_folder(r"E:\TV\Harbor Lights\Season 01\x.S01E01.mkv", "harbor lights"), r"E:\TV\Harbor Lights");
+        assert_eq!(
+            series_folder(
+                r"E:\TV\Harbor Lights\Season 01\x.S01E01.mkv",
+                "harbor lights"
+            ),
+            r"E:\TV\Harbor Lights"
+        );
         assert_eq!(quality_from_name("a.2160p.WEB-DL.mkv"), "WEBDL-2160p");
+    }
+
+    #[test]
+    fn quality_profile_order_is_used_for_ranking() {
+        let profiles = serde_json::json!([
+            {"name": "Any", "items": [
+                {"quality": {"id": 31, "name": "Bluray-2160p"}, "items": []},
+                {"quality": {"id": 13, "name": "HDTV-720p"}, "items": []}
+            ]}
+        ]);
+        let ranks = profile_ranks(&profiles);
+        assert!(ranks["Bluray-2160p"] > ranks["HDTV-720p"]);
+        assert!(quality_source_rank("Remux-2160p") > quality_source_rank("WEBRip-1080p"));
     }
 }

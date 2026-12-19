@@ -17,10 +17,18 @@ use std::sync::Arc;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<PathBuf> = None;
+    let mut inner_size = [1440.0_f32, 900.0_f32];
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--screenshot" && i + 1 < args.len() {
             screenshot = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        } else if args[i] == "--size" && i + 1 < args.len() {
+            if let Some((w, h)) = args[i + 1].split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                    inner_size = [w.clamp(900.0, 3840.0), h.clamp(560.0, 2160.0)];
+                }
+            }
             i += 1;
         }
         i += 1;
@@ -28,8 +36,8 @@ fn main() -> eframe::Result<()> {
 
     let mut vp = egui::ViewportBuilder::default()
         .with_title("SortCraft — Sonarr & Radarr Library Repair")
-        .with_inner_size([1440.0, 900.0])
-        .with_min_inner_size([1040.0, 640.0])
+        .with_inner_size(inner_size)
+        .with_min_inner_size([960.0, 600.0])
         .with_icon(Arc::new(hat::icon_data(64)));
     if screenshot.is_some() {
         vp = vp.with_active(false);

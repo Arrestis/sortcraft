@@ -31,7 +31,12 @@ impl Status {
             Status::Missing => "Missing",
         }
     }
-    pub const ALL: [Status; 4] = [Status::Ok, Status::Relink, Status::Duplicate, Status::Missing];
+    pub const ALL: [Status; 4] = [
+        Status::Ok,
+        Status::Relink,
+        Status::Duplicate,
+        Status::Missing,
+    ];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -53,7 +58,10 @@ impl Action {
         }
     }
     pub fn is_change(&self) -> bool {
-        matches!(self, Action::Relink | Action::KeepQuarantine | Action::KeepDelete)
+        matches!(
+            self,
+            Action::Relink | Action::KeepQuarantine | Action::KeepDelete
+        )
     }
     pub const ALL: [Action; 5] = [
         Action::NoChange,
@@ -89,6 +97,15 @@ pub struct Row {
     pub group: Option<String>,
     pub score: i32,
     pub hash: Option<String>,
+    /// Quality-profile rank reported by Sonarr/Radarr (higher is better).
+    #[serde(default)]
+    pub quality_rank: i32,
+    /// True for the copy selected to be kept in a duplicate group.
+    #[serde(default)]
+    pub keep: bool,
+    /// True when the kept copy was chosen manually instead of by the ranking rules.
+    #[serde(default)]
+    pub keep_overridden: bool,
 }
 
 impl Row {
@@ -116,6 +133,9 @@ impl Row {
             group: None,
             score: 0,
             hash: None,
+            quality_rank: 0,
+            keep: false,
+            keep_overridden: false,
         }
     }
     /// The file on disk this row's file action applies to.
@@ -134,10 +154,30 @@ pub struct AuditEntry {
     pub to: String,
     pub result: String,
     pub dry_run: bool,
+    /// keep / delete / override / relink / backup / api / plan / summary
+    #[serde(default)]
+    pub category: String,
+    /// Size of the file or database this entry refers to.
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// Disk space reclaimed by this entry (duplicate deletion).
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    /// True when this entry records a manual "Keep This Copy" override.
+    #[serde(default)]
+    pub override_decision: bool,
 }
 
 impl AuditEntry {
-    pub fn new(op: &str, service: &str, title: &str, from: &str, to: &str, result: &str, dry_run: bool) -> Self {
+    pub fn new(
+        op: &str,
+        service: &str,
+        title: &str,
+        from: &str,
+        to: &str,
+        result: &str,
+        dry_run: bool,
+    ) -> Self {
         AuditEntry {
             time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             operation: op.into(),
@@ -147,7 +187,24 @@ impl AuditEntry {
             to: to.into(),
             result: result.into(),
             dry_run,
+            category: String::new(),
+            size_bytes: 0,
+            reclaimed_bytes: 0,
+            override_decision: false,
         }
+    }
+    pub fn with_details(
+        mut self,
+        category: &str,
+        size_bytes: u64,
+        reclaimed_bytes: u64,
+        override_decision: bool,
+    ) -> Self {
+        self.category = category.into();
+        self.size_bytes = size_bytes;
+        self.reclaimed_bytes = reclaimed_bytes;
+        self.override_decision = override_decision;
+        self
     }
 }
 
@@ -157,34 +214,46 @@ pub enum LoserAction {
     Delete,
 }
 
+/// How deleted duplicate files are removed from disk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum DeleteMode {
+    RecycleBin,
+    Permanent,
+}
+impl Default for DeleteMode {
+    fn default() -> Self {
+        DeleteMode::RecycleBin
+    }
+}
+impl DeleteMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            DeleteMode::RecycleBin => "Recycle Bin",
+            DeleteMode::Permanent => "Permanent delete",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rules {
     pub prefer_existing: bool,
-    pub w_existing: i32,
     pub prefer_quality: bool,
-    pub w_quality: i32,
     pub prefer_valid_size: bool,
     pub min_size_mb: u64,
-    pub w_size: i32,
     pub prefer_root: bool,
     pub preferred_root: String,
-    pub w_root: i32,
     pub loser_action: LoserAction,
 }
 impl Default for Rules {
     fn default() -> Self {
         Rules {
             prefer_existing: true,
-            w_existing: 1000,
             prefer_quality: true,
-            w_quality: 100,
             prefer_valid_size: true,
             min_size_mb: 100,
-            w_size: 50,
             prefer_root: true,
             preferred_root: String::new(),
-            w_root: 75,
             loser_action: LoserAction::Quarantine,
         }
     }
@@ -205,6 +274,10 @@ pub struct Config {
     pub backup_fresh_minutes: i64,
     pub use_sonarr: bool,
     pub use_radarr: bool,
+    /// Deleted duplicates go to the Windows Recycle Bin by default.
+    pub delete_mode: DeleteMode,
+    /// UI scale factor (0.75 - 1.50).
+    pub ui_scale: f32,
     pub rules: Rules,
 }
 
@@ -224,6 +297,8 @@ impl Default for Config {
             backup_fresh_minutes: 120,
             use_sonarr: true,
             use_radarr: true,
+            delete_mode: DeleteMode::RecycleBin,
+            ui_scale: 1.0,
             rules: Rules::default(),
         }
     }
@@ -232,7 +307,11 @@ impl Default for Config {
 pub fn app_dir() -> PathBuf {
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(".")));
+        .unwrap_or_else(|_| {
+            std::env::var("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."))
+        });
     base.join("SortCraft")
 }
 
@@ -344,6 +423,12 @@ pub enum Msg {
     ScanDone(Result<ScanOutput, String>),
     BackupDone(Vec<BackupRecord>),
     ApplyRow(usize, Result<String, String>),
+    DeleteDone {
+        deleted: usize,
+        kept: usize,
+        errors: usize,
+        reclaimed: u64,
+    },
     Audit(AuditEntry),
     ApplyDone,
     Conn(Service, Result<String, String>),
@@ -391,67 +476,128 @@ pub fn path_under(p: &str, root: &str) -> bool {
     !r.is_empty() && (pkey(p) == r || pkey(p).starts_with(&(r + "/")))
 }
 
+/// Score shown in notes and the tooltip. Winner selection uses `rank_key`, which
+/// follows the retention priority: verified copy on disk, resolution, quality-profile
+/// rank, preferred root folder, then the larger valid file size.
+fn rank_score(r: &Row, rules: &Rules) -> i32 {
+    let mut s = 0;
+    if rules.prefer_existing && r.on_disk && r.error.is_none() {
+        s += 1_000_000;
+    }
+    if rules.prefer_quality {
+        s += r.res * 1000 + r.quality_rank * 10;
+    }
+    if rules.prefer_valid_size && r.size >= rules.min_size_mb * 1_000_000 {
+        s += 100;
+    }
+    if rules.prefer_root
+        && !rules.preferred_root.trim().is_empty()
+        && path_under(r.target_file(), &rules.preferred_root)
+    {
+        s += 50;
+    }
+    s + (r.size / 100_000_000).min(10_000) as i32
+}
+
+fn rank_key(r: &Row, rules: &Rules) -> (i32, i32, i32, u64, i32) {
+    let res = if rules.prefer_quality { r.res } else { 0 };
+    let qrank = if rules.prefer_quality {
+        r.quality_rank
+    } else {
+        0
+    };
+    let root = if rules.prefer_root
+        && !rules.preferred_root.trim().is_empty()
+        && path_under(r.target_file(), &rules.preferred_root)
+    {
+        1
+    } else {
+        0
+    };
+    let size = if rules.prefer_valid_size && r.size >= rules.min_size_mb * 1_000_000 {
+        r.size
+    } else {
+        0
+    };
+    let current = (pkey(r.target_file()) == pkey(&r.current_path)) as i32;
+    (res, qrank, root, size, current)
+}
+
 /// Rank duplicate candidates in each group with the configured rules and set proposed actions.
+/// Missing or offline paths are never selected to be kept.
 pub fn consolidate(rows: &mut [Row], rules: &Rules) {
     use std::collections::BTreeMap;
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         if let Some(g) = &r.group {
-            if !r.applied {
-                groups.entry(g.clone()).or_default().push(i);
-            }
+            groups.entry(g.clone()).or_default().push(i);
         }
     }
     for (_, idx) in groups {
         for &i in &idx {
-            let r = &rows[i];
-            let mut s = 0;
-            if rules.prefer_existing && r.on_disk {
-                s += rules.w_existing;
-            }
-            if rules.prefer_quality {
-                let q = match r.res {
-                    x if x >= 2160 => 4,
-                    x if x >= 1080 => 3,
-                    x if x >= 720 => 2,
-                    x if x > 0 => 1,
-                    _ => 0,
-                };
-                s += q * rules.w_quality;
-            }
-            if rules.prefer_valid_size && r.size >= rules.min_size_mb * 1_000_000 {
-                s += rules.w_size;
-            }
-            if rules.prefer_root && !rules.preferred_root.trim().is_empty() && path_under(r.target_file(), &rules.preferred_root) {
-                s += rules.w_root;
-            }
-            if pkey(r.target_file()) == pkey(&r.current_path) {
-                s += 1;
-            }
-            rows[i].score = s;
+            rows[i].score = rank_score(&rows[i], rules);
         }
-        let win = *idx
+        // A verified, existing file is mandatory; a missing/offline candidate can
+        // never win, even when every copy in the group is offline.
+        let eligible: Vec<usize> = idx
             .iter()
-            .max_by_key(|&&i| (rows[i].score, rows[i].size))
+            .copied()
+            .filter(|&i| rows[i].on_disk && rows[i].error.is_none() && !rows[i].applied)
+            .collect();
+        if eligible.is_empty() {
+            for &i in &idx {
+                let r = &mut rows[i];
+                if r.applied {
+                    continue;
+                }
+                r.keep = false;
+                r.keep_overridden = false;
+                r.selected = false;
+                if r.error.is_some() {
+                    r.action = Action::ManualReview;
+                } else {
+                    r.action = Action::NoChange;
+                    r.note = "Path no longer exists — nothing to keep or remove".into();
+                }
+            }
+            continue;
+        }
+        let win = *eligible
+            .iter()
+            .max_by_key(|&&i| (rank_key(&rows[i], rules), rank_score(&rows[i], rules)))
             .unwrap();
         let win_score = rows[win].score;
         let win_hash = rows[win].hash.clone();
         for &i in &idx {
             let r = &mut rows[i];
-            if r.error.is_some() {
-                r.action = Action::ManualReview;
+            r.keep_overridden = false;
+            if r.applied {
+                r.keep = i == win;
                 r.selected = false;
                 continue;
             }
+            if r.error.is_some() || !r.on_disk {
+                r.keep = false;
+                r.selected = false;
+                if r.error.is_some() {
+                    r.action = Action::ManualReview;
+                } else {
+                    r.action = Action::NoChange;
+                    r.note = "Path no longer exists — nothing to remove".into();
+                }
+                continue;
+            }
             if i == win {
+                r.keep = true;
                 if pkey(r.target_file()) == pkey(&r.current_path) {
                     r.action = Action::NoChange;
-                    r.note = format!("Best copy (score {}) — already linked", r.score);
+                    r.note = format!("Best copy kept (score {}) — already linked", r.score);
                 } else {
                     r.action = Action::Relink;
-                    r.note = format!("Best copy (score {}) — relink library to it", r.score);
+                    r.note = format!("Best copy kept (score {}) — relink library to it", r.score);
                 }
             } else {
+                r.keep = false;
                 r.action = match rules.loser_action {
                     LoserAction::Quarantine => Action::KeepQuarantine,
                     LoserAction::Delete => Action::KeepDelete,
@@ -463,14 +609,68 @@ pub fn consolidate(rows: &mut [Row], rules: &Rules) {
                     win_score,
                     if same { " — identical copy" } else { "" }
                 );
-                if !r.on_disk {
-                    r.action = Action::NoChange;
-                    r.note = "Path no longer exists — nothing to remove".into();
-                }
             }
             r.selected = r.action.is_change();
         }
     }
+}
+
+/// Manually choose which copy to keep in a duplicate group.
+/// Returns true when the selection changed.
+pub fn override_keep(rows: &mut [Row], chosen: usize, rules: &Rules) -> bool {
+    let Some(group) = rows.get(chosen).and_then(|r| r.group.clone()) else {
+        return false;
+    };
+    if rows[chosen].applied
+        || rows[chosen].error.is_some()
+        || !rows[chosen].on_disk
+        || rows[chosen].keep
+    {
+        return false;
+    }
+    let idx: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.group.as_deref() == Some(group.as_str()) && !r.applied)
+        .map(|(i, _)| i)
+        .collect();
+    for &i in &idx {
+        rows[i].keep = i == chosen;
+        rows[i].keep_overridden = i == chosen;
+    }
+    for &i in &idx {
+        let r = &mut rows[i];
+        if i == chosen {
+            r.note = format!(
+                "Manual override — keeping this copy ({}, {}p)",
+                if r.quality.is_empty() {
+                    "unknown quality"
+                } else {
+                    &r.quality
+                },
+                r.res
+            );
+            if pkey(r.target_file()) == pkey(&r.current_path) {
+                r.action = Action::NoChange;
+                r.selected = false;
+            } else {
+                r.action = Action::Relink;
+                r.selected = true;
+            }
+        } else if r.error.is_some() || !r.on_disk {
+            r.keep = false;
+            r.selected = false;
+        } else {
+            r.keep = false;
+            r.action = match rules.loser_action {
+                LoserAction::Quarantine => Action::KeepQuarantine,
+                LoserAction::Delete => Action::KeepDelete,
+            };
+            r.selected = true;
+            r.note = "Not kept after manual override — queued for duplicate cleanup".into();
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -479,13 +679,21 @@ mod tests {
 
     fn candidate(found: &str, size: u64, res: i32) -> Row {
         let mut r = Row::new(Service::Radarr, "Glass Meridian", "(2019)");
-        r.current_path = r"G:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv".into();
+        r.current_path =
+            r"G:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv".into();
         r.found_path = Some(found.into());
         r.status = Status::Duplicate;
         r.on_disk = true;
         r.size = size;
         r.res = res;
         r.quality = format!("Bluray-{res}p");
+        r.quality_rank = if res >= 2160 {
+            6
+        } else if res >= 1080 {
+            5
+        } else {
+            4
+        };
         r.group = Some("M-1".into());
         r
     }
@@ -493,17 +701,34 @@ mod tests {
     #[test]
     fn duplicate_ranking_keeps_best_and_quarantines_losers() {
         let mut rows = vec![
-            candidate(r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", 9_000_000_000, 1080),
-            candidate(r"F:\Backup\Glass.Meridian.2019.720p.mkv", 2_000_000_000, 720),
+            candidate(
+                r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv",
+                9_000_000_000,
+                1080,
+            ),
+            candidate(
+                r"F:\Backup\Glass.Meridian.2019.720p.mkv",
+                2_000_000_000,
+                720,
+            ),
         ];
-        let rules = Rules { preferred_root: r"E:\Movies".into(), ..Rules::default() };
+        let rules = Rules {
+            preferred_root: r"E:\Movies".into(),
+            ..Rules::default()
+        };
         consolidate(&mut rows, &rules);
         assert!(rows[0].score > rows[1].score);
         assert_eq!(rows[0].action, Action::Relink);
         assert_eq!(rows[1].action, Action::KeepQuarantine);
         assert!(rows[0].selected && rows[1].selected);
+        assert!(rows[0].keep && !rows[0].keep_overridden);
+        assert!(!rows[1].keep);
 
-        let delete_rules = Rules { loser_action: LoserAction::Delete, preferred_root: r"E:\Movies".into(), ..Rules::default() };
+        let delete_rules = Rules {
+            loser_action: LoserAction::Delete,
+            preferred_root: r"E:\Movies".into(),
+            ..Rules::default()
+        };
         consolidate(&mut rows, &delete_rules);
         assert_eq!(rows[0].action, Action::Relink);
         assert_eq!(rows[1].action, Action::KeepDelete);
@@ -512,12 +737,97 @@ mod tests {
     #[test]
     fn preferred_root_breaks_ties_between_equal_candidates() {
         let mut rows = vec![
-            candidate(r"F:\Old Movies\Glass.Meridian.2019.1080p.BluRay.mkv", 9_000_000_000, 1080),
-            candidate(r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", 9_000_000_000, 1080),
+            candidate(
+                r"F:\Old Movies\Glass.Meridian.2019.1080p.BluRay.mkv",
+                9_000_000_000,
+                1080,
+            ),
+            candidate(
+                r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv",
+                9_000_000_000,
+                1080,
+            ),
         ];
-        let rules = Rules { w_root: 500, preferred_root: r"E:\Movies".into(), ..Rules::default() };
+        let rules = Rules {
+            preferred_root: r"E:\Movies".into(),
+            ..Rules::default()
+        };
         consolidate(&mut rows, &rules);
         assert_eq!(rows[1].action, Action::Relink);
         assert_eq!(rows[0].action, Action::KeepQuarantine);
+    }
+
+    #[test]
+    fn larger_size_breaks_ties_only_when_resolution_and_quality_match() {
+        let mut rows = vec![
+            candidate(
+                r"E:\Movies\Glass Meridian (2019)\small-1080p.mkv",
+                8_000_000_000,
+                1080,
+            ),
+            candidate(
+                r"F:\Movies\Glass Meridian (2019)\large-1080p.mkv",
+                12_000_000_000,
+                1080,
+            ),
+            candidate(
+                r"F:\Movies\Glass Meridian (2019)\huge-720p.mkv",
+                40_000_000_000,
+                720,
+            ),
+        ];
+        consolidate(&mut rows, &Rules::default());
+        assert!(
+            rows[1].keep,
+            "larger 1080p file wins over smaller 1080p and larger 720p"
+        );
+        assert!(!rows[0].keep);
+        assert!(!rows[2].keep);
+    }
+
+    #[test]
+    fn missing_candidate_is_never_kept() {
+        let mut rows = vec![
+            candidate(
+                r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.2160p.Remux.mkv",
+                50_000_000_000,
+                2160,
+            ),
+            candidate(
+                r"F:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.720p.mkv",
+                2_000_000_000,
+                720,
+            ),
+        ];
+        rows[0].on_disk = false;
+        consolidate(&mut rows, &Rules::default());
+        assert!(!rows[0].keep);
+        assert_eq!(rows[0].action, Action::NoChange);
+        assert!(rows[1].keep);
+    }
+
+    #[test]
+    fn manual_override_switches_kept_copy_and_queues_previous_winner() {
+        let mut rows = vec![
+            candidate(
+                r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv",
+                9_000_000_000,
+                1080,
+            ),
+            candidate(
+                r"F:\Backup\Glass.Meridian.2019.720p.mkv",
+                2_000_000_000,
+                720,
+            ),
+        ];
+        let rules = Rules::default();
+        consolidate(&mut rows, &rules);
+        assert!(rows[0].keep);
+        assert!(override_keep(&mut rows, 1, &rules));
+        assert!(rows[1].keep && rows[1].keep_overridden);
+        assert!(!rows[0].keep);
+        assert!(rows[0].selected);
+        assert_eq!(rows[1].action, Action::Relink);
+        assert!(!override_keep(&mut rows, 1, &rules), "already kept");
     }
 }

@@ -5,6 +5,9 @@ Sonarr and Radarr libraries after a hard-drive failure, a drive-letter change, o
 folder. It is built with Rust and `eframe`/`egui`, ships as a real desktop window (no browser, no
 Docker, no server), and is licensed under the **GNU General Public License v3.0 or later**.
 
+Version 1.1 adds a **post-sync duplicate deletion workflow** with best-quality retention, per-file
+manual overrides, a Recycle Bin default, and a scalable window layout.
+
 ![SortCraft dashboard](docs/dashboard.png)
 
 ## What it does
@@ -25,21 +28,48 @@ Docker, no server), and is licensed under the **GNU General Public License v3.0 
   episode/movie. Candidates are ranked with configurable rules: existing file on disk, resolution /
   quality, valid minimum size, and preferred root folder. Lower-ranked copies can be quarantined or
   permanently deleted.
+- **Post-sync duplicate deletion** unlocks only after **Sync Libraries to Disk** has completed and
+  every path in the duplicate groups has been verified on an active HDD. The default retention rule
+  keeps the best copy in this order:
+  1. a verified existing file on disk (a missing or offline path is never kept);
+  2. higher video resolution, then higher quality-profile rank reported by Sonarr/Radarr;
+  3. larger valid file size as the tie-breaker.
+
+  The **Duplicates** view shows every candidate's exact path, quality, resolution, quality-profile
+  rank, size, kept/deleted decision and total space reclaimable. Pick any **Keep** radio button to
+  override the automatic choice for that duplicate group; the audit log records the override.
+  **Delete Duplicates** opens a confirmation modal listing every file being kept and every file being
+  deleted, the exact file count, and the total GB/TB reclaimed. Deleted files go to the **Windows
+  Recycle Bin by default**; permanent deletion is opt-in in **Settings → Deletion safety**.
+  Immediately after deletion, SortCraft queues Sonarr/Radarr refresh and rescan commands for every
+  affected item and records every kept file, deletion, override decision and reclaimed-space total in
+  the JSON/CSV audit log, Activity Log view and live console.
 - **Export Audit Log** saves the full audit trail as JSON or CSV. The same audit log is also saved
   automatically to the app data folder after every operation.
 - **Safety-locked Apply Changes** stays disabled until:
   1. fresh, verified database backups exist for every selected service;
   2. a Dry-Run scan has completed for the selected services;
-  3. Dry-Run mode has been switched off; and
-  4. at least one row with a change action is selected.
+  3. (for post-sync duplicate deletion) library sync has completed and active HDD paths are verified;
+  4. Dry-Run mode has been switched off; and
+  5. at least one row with a change action is selected.
 
   Clicking it opens a confirmation dialog that summarizes the actions and requires typing `APPLY`.
-  If any file will be permanently deleted, an additional acknowledgement checkbox is required.
+  **Delete Duplicates** requires typing `DELETE`; permanent deletion also requires an extra
+  acknowledgement checkbox.
 
 The left navigation rail contains **Dashboard**, **Backups & Safety**, **Drives & Sync**,
 **Duplicates**, **Missing Files**, **Activity Log** and **Settings**. A live console dock at the
 bottom shows Sonarr/Radarr API calls, drive scan progress, warnings and errors. Offline or
 disconnected drives and unreachable APIs are reported in inline banners and per-row error badges.
+
+### Scaling and readability
+
+- Zoom the whole interface with **Ctrl +**, **Ctrl −**, **Ctrl 0**, **Ctrl + mouse wheel**, the
+  `− 100% +` controls in the top bar, or **Settings → Display & scaling** (75%–150%). The zoom level
+  is saved with the configuration.
+- The top bar, toolbar, statistics cards, filter bar, tables, modals and settings form reflow at
+  narrow widths. Toolbars wrap, tables gain horizontal scrolling when needed, and small windows gain
+  vertical scrolling so labels, paths and buttons stay inside the window.
 
 ## Safety before deleting or moving media
 
@@ -51,10 +81,16 @@ SortCraft follows a strict preview-first workflow:
    actions. Change any proposed action from the table if needed.
 4. Turn Dry-Run off, select the rows to apply, and press **Apply Changes**.
 5. Confirm in the modal dialog.
+6. For duplicate cleanup, finish **Sync Libraries to Disk** and confirm the sync completed. Review
+   the **Duplicates** view, override the kept copy on any group if needed, turn Dry-Run off, press
+   **Delete Duplicates**, review the kept/deleted file lists and reclaimed space, type `DELETE`, and
+   confirm.
 
 Before any media file is moved or deleted, SortCraft re-checks the safety gates. Quarantined files
 are moved into `Quarantine\<Service>\...` (cross-drive moves are copied, size-checked, then the
-original is removed). Deletions are permanent and are only performed after the extra confirmation.
+original is removed). Duplicate deletions use the Windows Recycle Bin by default (permanent deletion
+is opt-in with an extra acknowledgement). If the manually kept copy needs a relink, SortCraft updates
+Sonarr/Radarr first and skips deleting that group's old copies if the relink fails.
 
 ## Downloads and releases
 
@@ -132,9 +168,9 @@ SortCraft only talks to the base URLs you configure in **Settings** and sends yo
 or `$HOME/SortCraft` on macOS/Linux) and are never hardcoded or sent anywhere else.
 
 For Sonarr it reads `/api/v3/series`, `/api/v3/episode?seriesId=...`,
-`/api/v3/episodefile?seriesId=...`, `/api/v3/rootfolder`, and can call `/api/v3/command`
+`/api/v3/episodefile?seriesId=...`, `/api/v3/rootfolder`, `/api/v3/qualityprofile`, and can call `/api/v3/command`
 (`RescanSeries`, `RefreshSeries`, `Backup`). For Radarr it reads `/api/v3/movie`,
-`/api/v3/rootfolder`, and can call `/api/v3/command` (`RescanMovie`, `RefreshMovie`, `Backup`).
+`/api/v3/rootfolder`, `/api/v3/qualityprofile`, and can call `/api/v3/command` (`RescanMovie`, `RefreshMovie`, `Backup`).
 Relinks use `PUT /api/v3/series/{id}` or `PUT /api/v3/movie/{id}` with `moveFiles=false`, adding a
 new root folder first when needed.
 
@@ -144,8 +180,8 @@ All data stays local:
 
 | File | Location | Purpose |
 | --- | --- | --- |
-| `config.json` | `%APPDATA%\SortCraft\config.json` (Windows) or `$HOME/SortCraft/config.json` | URLs, API keys, database paths, HDD drives, quarantine/backup folders, ranking rules |
-| `audit-log.json` | same folder as `config.json` | Full automatic audit history |
+| `config.json` | `%APPDATA%\SortCraft\config.json` (Windows) or `$HOME/SortCraft/config.json` | URLs, API keys, database paths, HDD drives, quarantine/backup folders, ranking rules, Recycle Bin/permanent delete mode, UI scale |
+| `audit-log.json` | same folder as `config.json` | Full automatic audit history (operations, kept/deleted files, overrides, reclaimed space, API rescans) |
 | Database backups | Backup folder (configurable; default `<app data>/Backups`) | Timestamped `sonarr_*.db` / `radarr_*.db` copies |
 | Quarantined media | Quarantine folder (configurable; default `<app data>/Quarantine`) | Lower-ranked duplicate files moved here |
 
@@ -159,6 +195,8 @@ All data stays local:
   uses Sonarr/Radarr's own `Backup` command and verifies the newest service-side backup is fresh.
 - macOS builds are ad-hoc signed rather than notarized with a paid Apple Developer ID.
 - Drive letters are a Windows concept; on macOS/Linux add mount folders instead.
+- The Recycle Bin option uses the Windows shell; on macOS/Linux the Recycle Bin setting falls back to
+  removing the file directly, so use a backup/quarantine workflow there.
 
 ## License
 

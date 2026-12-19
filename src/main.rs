@@ -1,0 +1,61 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod arr;
+mod demo;
+mod hat;
+mod model;
+mod ops;
+mod scan;
+mod splash;
+mod theme;
+
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut screenshot: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--screenshot" && i + 1 < args.len() {
+            screenshot = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        }
+        i += 1;
+    }
+
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title("SortCraft — Sonarr & Radarr Library Repair")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1040.0, 640.0])
+        .with_icon(Arc::new(hat::icon_data(64)));
+    if screenshot.is_some() {
+        vp = vp.with_active(false);
+        #[cfg(windows)]
+        {
+            vp = vp.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
+        viewport: vp,
+        run_and_return: true,
+        ..Default::default()
+    };
+    #[cfg(target_os = "macos")]
+    if screenshot.is_some() {
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            b.with_activate_ignoring_other_apps(false);
+        }));
+    }
+
+    eframe::run_native(
+        "SortCraft",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot)))),
+    )
+}

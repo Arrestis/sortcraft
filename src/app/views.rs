@@ -1,0 +1,882 @@
+//! Workspace views, the settings form and the confirmation dialog.
+
+use super::*;
+use egui_extras::{Column, TableBuilder};
+
+impl App {
+    fn banners_ui(&mut self, ui: &mut Ui) {
+        let mut remove = None;
+        let n = self.banners.len();
+        for i in (n.saturating_sub(3)..n).rev() {
+            let (l, t) = &self.banners[i];
+            let (col, icon) = match l {
+                Level::Error => (MISSING, "⛔"),
+                Level::Warn => (DUP, "⚠"),
+                Level::Ok => (OK, "✔"),
+                _ => (NAV_ACTIVE, "ℹ"),
+            };
+            Frame::new()
+                .fill(col.gamma_multiply(0.14))
+                .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.7)))
+                .corner_radius(4)
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon).color(col).size(15.0));
+                        ui.label(RichText::new(t).color(WHITE));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("✖").color(TEXT_DIM)).frame(false)).on_hover_text("Dismiss").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(i) = remove {
+            self.banners.remove(i);
+        }
+    }
+
+    pub(super) fn central(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().frame(Frame::new().fill(CONTENT)).show(ctx, |ui| {
+            self.toolbar(ui);
+            Frame::new().inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 6 }).show(ui, |ui| {
+                self.banners_ui(ui);
+                match self.view {
+                    View::Dashboard => self.dashboard(ui),
+                    View::Backups => self.backups_view(ui),
+                    View::Drives => self.drives_view(ui),
+                    View::Duplicates => self.duplicates_view(ui),
+                    View::Missing => self.missing_view(ui),
+                    View::Activity => self.activity_view(ui),
+                    View::Settings => {
+                        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_form(ui));
+                    }
+                }
+            });
+        });
+    }
+
+    fn empty_state(&mut self, ui: &mut Ui) {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(96.0, 96.0), Sense::hover());
+            hat::paint(ui.painter(), r);
+            ui.add_space(8.0);
+            ui.label(RichText::new("No scan yet").size(22.0).strong().color(WHITE));
+            ui.label(
+                RichText::new("1. Settings: add Sonarr/Radarr URLs + API keys and pick your HDD drives.   2. Backup DBs.   3. Dry-Run Scan.")
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(14.0);
+        });
+        ui.horizontal(|ui| {
+            let w = 3.0 * 170.0 + 16.0;
+            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+            if ui.add(egui::Button::new("⚙  Open Settings").min_size(egui::vec2(170.0, 34.0))).clicked() {
+                self.view = View::Settings;
+            }
+            if ui
+                .add(egui::Button::new(RichText::new("🔍  Run Dry-Run Scan").color(Color32::BLACK)).fill(NAV_ACTIVE).min_size(egui::vec2(170.0, 34.0)))
+                .clicked()
+            {
+                self.start_scan(After::Nothing);
+            }
+            if ui
+                .add(egui::Button::new("Load sample data").min_size(egui::vec2(170.0, 34.0)))
+                .on_hover_text("Explore the workflow with made-up titles. Nothing is touched.")
+                .clicked()
+            {
+                self.load_demo();
+            }
+        });
+    }
+
+    fn stat_card(ui: &mut Ui, w: f32, value: String, label: &str, sub: &str, color: Color32) {
+        let resp = Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .corner_radius(4)
+            .inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 10 })
+            .show(ui, |ui| {
+                ui.set_width(w - 28.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(label).size(12.5).color(TEXT_DIM));
+                    ui.label(RichText::new(value).size(26.0).strong().color(color));
+                    ui.add(egui::Label::new(RichText::new(sub).size(11.0).color(TEXT_DIM)).truncate());
+                });
+            })
+            .response;
+        let r = resp.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(r.min, egui::vec2(4.0, r.height())),
+            egui::CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 },
+            color,
+        );
+    }
+
+    fn dashboard(&mut self, ui: &mut Ui) {
+        if self.rows.is_empty() && self.busy.is_none() {
+            self.empty_state(ui);
+            return;
+        }
+        let c = |s: Status| self.counts_for(|r| r.status == s);
+        let gap = 10.0;
+        let w = ((ui.available_width() - gap * 5.0) / 6.0).floor();
+        let s_sub = format!("{} episode files", self.counts.episode_files);
+        let r_sub = format!("{} movie files", self.counts.movie_files);
+        let vals = [c(Status::Ok), c(Status::Relink), c(Status::Duplicate), c(Status::Missing)];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            Self::stat_card(ui, w, self.counts.series.to_string(), "Sonarr series", &s_sub, if self.cfg.use_sonarr { SONARR } else { TEXT_DIM });
+            Self::stat_card(ui, w, self.counts.movies.to_string(), "Radarr movies", &r_sub, if self.cfg.use_radarr { RADARR } else { TEXT_DIM });
+            Self::stat_card(ui, w, vals[0].to_string(), "OK", "file at library path", OK);
+            Self::stat_card(ui, w, vals[1].to_string(), "Relink", "found on another drive", RELINK);
+            Self::stat_card(ui, w, vals[2].to_string(), "Duplicate", "copies to consolidate", DUP);
+            Self::stat_card(ui, w, vals[3].to_string(), "Missing", "not found anywhere", MISSING);
+        });
+        ui.add_space(10.0);
+        self.rows_table(ui, "dash", |_| true);
+    }
+
+    fn visible(&self, extra: &dyn Fn(&Row) -> bool) -> Vec<usize> {
+        let q = self.filter_text.to_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                self.in_services(r)
+                    && extra(r)
+                    && self.filter_service.map(|s| s == r.service).unwrap_or(true)
+                    && self.filter_status.map(|s| s == r.status).unwrap_or(true)
+                    && (q.is_empty()
+                        || r.title.to_lowercase().contains(&q)
+                        || r.current_path.to_lowercase().contains(&q)
+                        || r.found_path.as_deref().unwrap_or("").to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn filter_bar(&mut self, ui: &mut Ui, extra: &dyn Fn(&Row) -> bool) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Show").color(TEXT_DIM));
+            egui::ComboBox::from_id_salt("svcfilter")
+                .width(110.0)
+                .selected_text(self.filter_service.map(|s| s.name()).unwrap_or("All services"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.filter_service, None, "All services");
+                    ui.selectable_value(&mut self.filter_service, Some(Service::Sonarr), "Sonarr");
+                    ui.selectable_value(&mut self.filter_service, Some(Service::Radarr), "Radarr");
+                });
+            ui.add_space(6.0);
+            let total = self.counts_for(|r| extra(r));
+            let sel = self.filter_status.is_none();
+            let b = egui::Button::new(RichText::new(format!("All  {total}")).color(if sel { Color32::BLACK } else { TEXT }))
+                .fill(if sel { NAV_ACTIVE } else { Color32::from_rgb(0x30, 0x30, 0x30) });
+            if ui.add(b).clicked() {
+                self.filter_status = None;
+            }
+            for s in Status::ALL {
+                let n = self.counts_for(|r| r.status == s && extra(r));
+                if n == 0 && self.filter_status != Some(s) {
+                    continue;
+                }
+                let on = self.filter_status == Some(s);
+                let col = status_color(s);
+                let b = egui::Button::new(RichText::new(format!("{}  {n}", s.label())).color(if on { Color32::BLACK } else { col }))
+                    .fill(if on { col } else { Color32::from_rgb(0x30, 0x30, 0x30) })
+                    .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.6)));
+                if ui.add(b).clicked() {
+                    self.filter_status = if on { None } else { Some(s) };
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let vis = self.visible(extra);
+                let selected = vis.iter().filter(|&&i| self.rows[i].selected).count();
+                if ui.small_button("Select none").clicked() {
+                    for &i in &vis {
+                        self.rows[i].selected = false;
+                    }
+                }
+                if ui.small_button("Select all changes").clicked() {
+                    for &i in &vis {
+                        let r = &mut self.rows[i];
+                        r.selected = r.action.is_change() && !r.applied && r.error.is_none();
+                    }
+                }
+                ui.label(RichText::new(format!("{} shown • {} selected", vis.len(), selected)).size(12.0).color(TEXT_DIM));
+            });
+        });
+    }
+
+    fn rows_table(&mut self, ui: &mut Ui, id: &str, extra: impl Fn(&Row) -> bool) {
+        self.filter_bar(ui, &extra);
+        ui.add_space(4.0);
+        let vis = self.visible(&extra);
+        let locked = self.busy.is_some();
+        let rows = &mut self.rows;
+        Frame::new()
+            .fill(Color32::from_rgb(0x24, 0x24, 0x24))
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.push_id(id, |ui| {
+                    TableBuilder::new(ui)
+                        .striped(true)
+                        .auto_shrink(false)
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .column(Column::exact(26.0))
+                        .column(Column::exact(168.0).clip(true))
+                        .column(Column::exact(68.0))
+                        .column(Column::remainder().at_least(140.0).clip(true))
+                        .column(Column::remainder().at_least(140.0).clip(true))
+                        .column(Column::exact(82.0))
+                        .column(Column::exact(106.0).clip(true))
+                        .column(Column::exact(178.0).clip(true))
+                        .header(30.0, |mut h| {
+                            for t in ["", "Title", "Service", "Current DB Path", "Found HDD Path", "Status", "Size / Quality", "Proposed Action"] {
+                                h.col(|ui| {
+                                    ui.label(RichText::new(t).strong().size(13.0).color(Color32::from_rgb(0xb8, 0xb8, 0xb8)));
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(32.0, vis.len(), |mut row| {
+                                let i = vis[row.index()];
+                                let r = &mut rows[i];
+                                row.col(|ui| {
+                                    ui.add_enabled(!locked && !r.applied && r.action.is_change(), egui::Checkbox::without_text(&mut r.selected));
+                                });
+                                row.col(|ui| {
+                                    let t = RichText::new(&r.title).color(if r.applied { TEXT_DIM } else { WHITE });
+                                    let resp = ui.add(egui::Label::new(t).truncate());
+                                    resp.on_hover_text(format!("{} {}\n{}", r.title, r.detail, r.note));
+                                    if !r.detail.is_empty() {
+                                        ui.label(RichText::new(&r.detail).size(11.5).color(TEXT_DIM));
+                                    }
+                                });
+                                row.col(|ui| {
+                                    badge(ui, r.service.name(), service_color(r.service), r.service == Service::Radarr);
+                                });
+                                row.col(|ui| {
+                                    let col = if r.status == Status::Ok { TEXT } else { Color32::from_rgb(0xa0, 0xa0, 0xa0) };
+                                    path_label(ui, &r.current_path, col);
+                                });
+                                row.col(|ui| match &r.found_path {
+                                    Some(p) if pkey(p) != pkey(&r.current_path) => path_label(ui, p, RELINK),
+                                    Some(_) => {
+                                        ui.label(RichText::new("= library path").size(12.0).color(TEXT_DIM));
+                                    }
+                                    None if r.status == Status::Ok => {
+                                        ui.label(RichText::new("✔ present").size(12.0).color(OK.gamma_multiply(0.8)));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("— not found").size(12.0).color(MISSING.gamma_multiply(0.85)));
+                                    }
+                                });
+                                row.col(|ui| {
+                                    if let Some(e) = &r.error {
+                                        badge(ui, "⚠ Error", ERROR, false).on_hover_text(e);
+                                    } else if r.applied {
+                                        badge(ui, "✔ Done", Color32::from_rgb(0x2f, 0x6b, 0x3d), false);
+                                    } else {
+                                        badge(ui, r.status.label(), status_color(r.status), r.status != Status::Missing).on_hover_text(&r.note);
+                                    }
+                                });
+                                row.col(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.label(RichText::new(human_size(r.size)).size(12.5));
+                                        if !r.quality.is_empty() {
+                                            ui.label(RichText::new(&r.quality).size(10.5).color(TEXT_DIM));
+                                        }
+                                    });
+                                });
+                                row.col(|ui| {
+                                    ui.add_enabled_ui(!locked && !r.applied, |ui| {
+                                        let before = r.action;
+                                        egui::ComboBox::from_id_salt(("act", i))
+                                            .width(130.0)
+                                            .selected_text(RichText::new(r.action.label()).color(action_color(r.action)))
+                                            .show_ui(ui, |ui| {
+                                                for a in Action::ALL {
+                                                    ui.selectable_value(&mut r.action, a, RichText::new(a.label()).color(action_color(a)));
+                                                }
+                                            });
+                                        if before != r.action {
+                                            r.selected = r.action.is_change();
+                                            if r.action == Action::Relink && r.found_path.is_none() {
+                                                r.action = Action::ManualReview;
+                                                r.selected = false;
+                                            }
+                                        }
+                                    });
+                                    if !r.note.is_empty() {
+                                        ui.label(RichText::new("ℹ").color(TEXT_DIM)).on_hover_text(&r.note);
+                                    }
+                                });
+                            });
+                        });
+                });
+            });
+    }
+
+    fn backups_view(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            section_title(ui, "Backups & Safety");
+            ui.label(
+                RichText::new("Media is never moved or deleted until fresh, verified copies of the selected service databases exist, a Dry-Run has completed, and you confirm.")
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(10.0);
+            let w = ((ui.available_width() - 24.0) / 3.0).max(260.0);
+            ui.horizontal_top(|ui| {
+                for s in [Service::Sonarr, Service::Radarr] {
+                    let selected = match s {
+                        Service::Sonarr => self.cfg.use_sonarr,
+                        Service::Radarr => self.cfg.use_radarr,
+                    };
+                    card(ui, |ui| {
+                        ui.set_width(w - 30.0);
+                        ui.set_min_height(150.0);
+                        ui.horizontal(|ui| {
+                            badge(ui, s.name(), service_color(s), s == Service::Radarr);
+                            ui.label(RichText::new(format!("{}.db", s.name().to_lowercase())).strong().color(WHITE));
+                            if !selected {
+                                ui.label(RichText::new("(not selected)").color(TEXT_DIM));
+                            }
+                        });
+                        ui.add_space(4.0);
+                        path_label(ui, self.cfg.db(s), TEXT);
+                        ui.add_space(6.0);
+                        match self.fresh_backup(s) {
+                            Some(b) => {
+                                badge(ui, "✔ Verified backup", OK, true);
+                                ui.label(RichText::new(format!("{} • {} • {}", b.time.format("%Y-%m-%d %H:%M:%S"), human_size(b.size), b.method)).size(12.0));
+                                path_label(ui, &b.path, TEXT_DIM);
+                                if !b.sha256.is_empty() {
+                                    ui.label(RichText::new(format!("sha256 {}…", &b.sha256[..b.sha256.len().min(16)])).monospace().size(11.0).color(TEXT_DIM));
+                                }
+                            }
+                            None => {
+                                badge(ui, "No fresh backup", if selected { MISSING } else { Color32::from_rgb(0x55, 0x55, 0x55) }, false);
+                                ui.label(RichText::new(format!("Backups count as fresh for {} minutes.", self.cfg.backup_fresh_minutes)).size(12.0).color(TEXT_DIM));
+                            }
+                        }
+                    });
+                }
+                card(ui, |ui| {
+                    ui.set_width(w - 30.0);
+                    ui.set_min_height(150.0);
+                    ui.label(RichText::new("Apply Changes unlocks when").strong().color(WHITE));
+                    ui.add_space(4.0);
+                    self.gate_list(ui, false);
+                    ui.label(RichText::new("…and you confirm in the final dialog.").size(12.0).color(TEXT_DIM));
+                    ui.add_space(6.0);
+                    if ui.add_enabled(self.busy.is_none(), egui::Button::new(RichText::new("💾  Backup DBs now").color(Color32::BLACK)).fill(OK)).clicked() {
+                        self.start_backup();
+                    }
+                });
+            });
+            ui.add_space(14.0);
+            section_title(ui, "Backup history");
+            ui.add_space(4.0);
+            if self.backups.is_empty() {
+                ui.label(RichText::new("No backups made in this session yet.").color(TEXT_DIM));
+            } else {
+                egui::Grid::new("bk").striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
+                    for h in ["Time", "Service", "Result", "Size", "Method", "Backup file"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for b in self.backups.iter().rev() {
+                        ui.label(b.time.format("%Y-%m-%d %H:%M:%S").to_string());
+                        badge(ui, b.service.name(), service_color(b.service), b.service == Service::Radarr);
+                        if b.verified {
+                            badge(ui, "Verified", OK, true);
+                        } else {
+                            badge(ui, "Failed", MISSING, false).on_hover_text(b.error.clone().unwrap_or_default());
+                        }
+                        ui.label(human_size(b.size));
+                        ui.label(&b.method);
+                        let t = if b.path.is_empty() { b.error.clone().unwrap_or_default() } else { b.path.clone() };
+                        ui.label(RichText::new(t).monospace().size(11.5));
+                        ui.end_row();
+                    }
+                });
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("Backup folder: {}", self.cfg.backup_dir)).size(12.0).color(TEXT_DIM));
+        });
+    }
+
+    fn drives_view(&mut self, ui: &mut Ui) {
+        section_title(ui, "Drives & Sync");
+        ui.label(
+            RichText::new("Library entries are matched to video files on these drives by title, season/episode or year, and file size. Relinks update the series/movie folder and root folder, then ask Sonarr/Radarr to rescan.")
+                .color(TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        let drives: Vec<DriveInfo> = if self.drives_info.is_empty() {
+            self.cfg
+                .drives
+                .iter()
+                .map(|d| DriveInfo { path: d.clone(), online: std::path::Path::new(d).exists(), ..Default::default() })
+                .collect()
+        } else {
+            self.drives_info.clone()
+        };
+        if drives.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("No drives selected.").color(DUP));
+                if ui.button("Choose drives in Settings").clicked() {
+                    self.view = View::Settings;
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            for d in &drives {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, if d.online { CARD_BORDER } else { MISSING.gamma_multiply(0.6) }))
+                    .corner_radius(4)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(200.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("🖴").size(22.0).color(if d.online { OK } else { MISSING }));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&d.path).strong().color(WHITE));
+                                if d.online {
+                                    ui.label(RichText::new(format!("{} videos • {}", d.files, human_size(d.bytes))).size(12.0).color(TEXT_DIM));
+                                } else {
+                                    ui.label(RichText::new("Offline").size(12.0).color(MISSING));
+                                }
+                                if let (true, Some(e)) = (d.online, &d.error) {
+                                    ui.label(RichText::new(format!("⚠ {e}")).size(11.0).color(DUP));
+                                }
+                            });
+                        });
+                    });
+            }
+        });
+        ui.add_space(8.0);
+        self.rows_table(ui, "drives", |r| r.status == Status::Relink || (r.status == Status::Ok && r.action == Action::ManualReview));
+    }
+
+    fn rules_editor(&mut self, ui: &mut Ui) {
+        let r = &mut self.cfg.rules;
+        egui::Grid::new("rules").spacing([14.0, 6.0]).show(ui, |ui| {
+            ui.checkbox(&mut r.prefer_existing, "File exists on disk");
+            ui.add(egui::DragValue::new(&mut r.w_existing).range(0..=5000).prefix("weight "));
+            ui.checkbox(&mut r.prefer_quality, "Higher resolution / quality");
+            ui.add(egui::DragValue::new(&mut r.w_quality).range(0..=1000).prefix("weight "));
+            ui.end_row();
+            ui.checkbox(&mut r.prefer_valid_size, "Valid size, at least");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut r.min_size_mb).range(1..=100000).suffix(" MB"));
+                ui.add(egui::DragValue::new(&mut r.w_size).range(0..=1000).prefix("weight "));
+            });
+            ui.checkbox(&mut r.prefer_root, "Preferred root folder");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut r.preferred_root).hint_text(r"e.g. E:\TV").desired_width(120.0));
+                ui.add(egui::DragValue::new(&mut r.w_root).range(0..=1000).prefix("weight "));
+            });
+            ui.end_row();
+            ui.label("Lower-ranked copies:");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut r.loser_action, LoserAction::Quarantine, "Keep & Quarantine");
+                ui.radio_value(&mut r.loser_action, LoserAction::Delete, RichText::new("Keep & Delete").color(MISSING));
+            });
+            ui.end_row();
+        });
+    }
+
+    fn duplicates_view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            section_title(ui, "Duplicates");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let b = egui::Button::new(RichText::new("📑  Re-rank with these rules").color(Color32::BLACK)).fill(DUP);
+                if ui.add_enabled(self.busy.is_none(), b).clicked() {
+                    consolidate(&mut self.rows, &self.cfg.rules);
+                    self.log(Level::Info, "Duplicates re-ranked with the current rules.");
+                }
+            });
+        });
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Ranking rules — the highest score is kept; other copies are quarantined (or deleted) only after confirmation")
+                    .size(12.5)
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(4.0);
+            self.rules_editor(ui);
+        });
+        ui.add_space(8.0);
+        self.rows_table(ui, "dups", |r| r.status == Status::Duplicate);
+    }
+
+    fn missing_view(&mut self, ui: &mut Ui) {
+        section_title(ui, "Missing Files");
+        ui.label(
+            RichText::new("Library entries whose file is not at the recorded path and was not found on any selected drive. Reconnect the drive and re-scan, or handle them in Sonarr/Radarr.")
+                .color(TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        self.rows_table(ui, "missing", |r| r.status == Status::Missing || r.error.is_some());
+    }
+
+    fn activity_view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            section_title(ui, "Activity Log");
+            ui.label(RichText::new(format!("{} audit entries", self.audit.len())).color(TEXT_DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("📤  Export JSON / CSV").clicked() {
+                    self.export_audit();
+                }
+            });
+        });
+        ui.label(
+            RichText::new(format!(
+                "Every backup, relink, move, quarantine, deletion and API rescan — plus the dry-run plan — is recorded here and saved automatically to {}.",
+                ops::audit_log_path().display()
+            ))
+            .size(12.0)
+            .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        let q = self.filter_text.to_lowercase();
+        let idx: Vec<usize> = self
+            .audit
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, e)| {
+                q.is_empty() || e.title.to_lowercase().contains(&q) || e.from.to_lowercase().contains(&q) || e.operation.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let audit = &self.audit;
+        Frame::new()
+            .fill(Color32::from_rgb(0x24, 0x24, 0x24))
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .auto_shrink(false)
+                    .cell_layout(Layout::left_to_right(Align::Center))
+                    .column(Column::initial(140.0))
+                    .column(Column::initial(150.0).clip(true))
+                    .column(Column::initial(76.0))
+                    .column(Column::initial(190.0).clip(true))
+                    .column(Column::initial(260.0).clip(true))
+                    .column(Column::initial(240.0).clip(true))
+                    .column(Column::remainder().clip(true))
+                    .header(28.0, |mut h| {
+                        for t in ["Time", "Operation", "Service", "Title", "From", "To", "Result"] {
+                            h.col(|ui| {
+                                ui.label(RichText::new(t).strong());
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(26.0, idx.len(), |mut row| {
+                            let e = &audit[idx[row.index()]];
+                            row.col(|ui| {
+                                ui.label(RichText::new(&e.time).monospace().size(11.5));
+                            });
+                            row.col(|ui| {
+                                let c = if e.dry_run {
+                                    TEXT_DIM
+                                } else if e.operation.contains("Delete") {
+                                    MISSING
+                                } else if e.operation.contains("Quarantine") {
+                                    DUP
+                                } else {
+                                    NAV_ACTIVE
+                                };
+                                ui.label(RichText::new(&e.operation).color(c));
+                            });
+                            row.col(|ui| {
+                                if e.service == "Sonarr" {
+                                    badge(ui, "Sonarr", SONARR, false);
+                                } else if e.service == "Radarr" {
+                                    badge(ui, "Radarr", RADARR, true);
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(&e.title).truncate());
+                            });
+                            row.col(|ui| path_label(ui, &e.from, TEXT));
+                            row.col(|ui| path_label(ui, &e.to, RELINK));
+                            row.col(|ui| {
+                                let c = if e.result.starts_with("error") || e.result.starts_with("failed") {
+                                    MISSING
+                                } else if e.dry_run {
+                                    TEXT_DIM
+                                } else {
+                                    OK
+                                };
+                                ui.add(egui::Label::new(RichText::new(&e.result).color(c)).truncate()).on_hover_text(&e.result);
+                            });
+                        });
+                    });
+            });
+    }
+
+    fn browse_file(target: &mut String, title: &str) {
+        if let Some(p) = rfd::FileDialog::new().set_title(title).add_filter("SQLite database", &["db"]).pick_file() {
+            *target = p.to_string_lossy().into();
+        }
+    }
+    fn browse_folder(target: &mut String, title: &str) {
+        if let Some(p) = rfd::FileDialog::new().set_title(title).pick_folder() {
+            *target = p.to_string_lossy().into();
+        }
+    }
+
+    fn settings_form(&mut self, ui: &mut Ui) {
+        section_title(ui, "Settings");
+        ui.label(
+            RichText::new(format!("Stored locally in {} — API keys are only ever sent to your own Sonarr/Radarr.", Config::path().display()))
+                .size(12.0)
+                .color(TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        for s in [Service::Sonarr, Service::Radarr] {
+            let mut test = false;
+            card(ui, |ui| {
+                ui.set_width(ui.available_width().min(820.0));
+                ui.horizontal(|ui| {
+                    badge(ui, s.name(), service_color(s), s == Service::Radarr);
+                    match &self.conn[s as usize] {
+                        Some(Ok(v)) => {
+                            ui.label(RichText::new(format!("✔ {v}")).color(OK));
+                        }
+                        Some(Err(e)) => {
+                            ui.label(RichText::new(format!("⛔ {e}")).color(MISSING));
+                        }
+                        None => {}
+                    }
+                });
+                let show = self.show_keys;
+                let (url, key, db) = match s {
+                    Service::Sonarr => (&mut self.cfg.sonarr_url, &mut self.cfg.sonarr_key, &mut self.cfg.sonarr_db),
+                    Service::Radarr => (&mut self.cfg.radarr_url, &mut self.cfg.radarr_key, &mut self.cfg.radarr_db),
+                };
+                egui::Grid::new(("svc", s as u8)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Base URL");
+                    let hint = if s == Service::Sonarr { "http://localhost:8989" } else { "http://localhost:7878" };
+                    ui.add(egui::TextEdit::singleline(url).desired_width(360.0).hint_text(hint));
+                    ui.end_row();
+                    ui.label("API key");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(key).password(!show).desired_width(360.0).hint_text("Settings → General → Security → API Key"));
+                        test = ui.button("Test connection").clicked();
+                    });
+                    ui.end_row();
+                    ui.label("Database file");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(db).desired_width(360.0));
+                        if ui.button("Browse…").clicked() {
+                            Self::browse_file(db, &format!("Locate {}.db", s.name().to_lowercase()));
+                        }
+                    });
+                    ui.end_row();
+                });
+            });
+            if test {
+                self.test_connection(s);
+            }
+            ui.add_space(8.0);
+        }
+        ui.checkbox(&mut self.show_keys, "Show API keys");
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width().min(820.0));
+            ui.label(RichText::new("HDD drives / folders to scan").strong().color(WHITE));
+            let mut remove = None;
+            for (i, d) in self.cfg.drives.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let online = std::path::Path::new(d).exists();
+                    ui.label(RichText::new("🖴").color(if online { OK } else { MISSING }));
+                    ui.label(RichText::new(d).monospace());
+                    if !online {
+                        ui.label(RichText::new("offline").color(MISSING).size(12.0));
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.cfg.drives.remove(i);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_drive).hint_text(r"D:\  or  E:\Media").desired_width(200.0));
+                if ui.button("Add").clicked() && !self.new_drive.trim().is_empty() {
+                    self.cfg.drives.push(self.new_drive.trim().to_string());
+                    self.new_drive.clear();
+                }
+                if ui.button("Browse folder…").clicked() {
+                    let mut p = String::new();
+                    Self::browse_folder(&mut p, "Choose a drive or media folder");
+                    if !p.is_empty() {
+                        self.cfg.drives.push(p);
+                    }
+                }
+                ui.label(RichText::new("Quick add:").color(TEXT_DIM));
+                for l in b'D'..=b'Z' {
+                    let d = format!("{}:\\", l as char);
+                    if !self.cfg.drives.contains(&d) && std::path::Path::new(&d).exists() && ui.small_button(&d).clicked() {
+                        self.cfg.drives.push(d);
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width().min(820.0));
+            egui::Grid::new("paths").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Quarantine folder");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.quarantine_dir).desired_width(420.0));
+                    if ui.button("Browse…").clicked() {
+                        Self::browse_folder(&mut self.cfg.quarantine_dir, "Quarantine folder");
+                    }
+                });
+                ui.end_row();
+                ui.label("Backup folder");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.backup_dir).desired_width(420.0));
+                    if ui.button("Browse…").clicked() {
+                        Self::browse_folder(&mut self.cfg.backup_dir, "Backup folder");
+                    }
+                });
+                ui.end_row();
+                ui.label("Backups stay fresh for");
+                ui.add(egui::DragValue::new(&mut self.cfg.backup_fresh_minutes).range(5..=1440).suffix(" minutes"));
+                ui.end_row();
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width().min(820.0));
+            ui.label(RichText::new("Duplicate ranking rules").strong().color(WHITE));
+            self.rules_editor(ui);
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let b = egui::Button::new(RichText::new("💾  Save settings").color(Color32::BLACK)).fill(NAV_ACTIVE).min_size(egui::vec2(150.0, 32.0));
+            if ui.add(b).clicked() {
+                match self.cfg.save() {
+                    Ok(p) => self.log(Level::Ok, format!("Settings saved to {}", p.display())),
+                    Err(e) => self.banners.push((Level::Error, format!("Could not save settings: {e}"))),
+                }
+            }
+            if self.demo {
+                if ui.button("Clear sample data").clicked() {
+                    self.demo = false;
+                    self.rows.clear();
+                    self.audit.clear();
+                    self.backups.clear();
+                    self.drives_info.clear();
+                    self.counts = LibCounts::default();
+                    self.scan_done_at = None;
+                    self.banners.clear();
+                    self.log(Level::Info, "Sample data cleared.");
+                }
+            } else if ui.button("Load sample data").clicked() {
+                self.load_demo();
+            }
+        });
+        ui.add_space(10.0);
+    }
+
+    pub(super) fn modals(&mut self, ctx: &egui::Context) {
+        if self.settings_open {
+            let mut open = true;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .default_size([780.0, 640.0])
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_form(ui));
+                });
+            self.settings_open = open;
+        }
+        if !self.confirm_open {
+            return;
+        }
+        let plan = self.plan();
+        let n = |a: Action| plan.iter().filter(|(_, r)| r.action == a).count();
+        let (rel, qua, del) = (n(Action::Relink), n(Action::KeepQuarantine), n(Action::KeepDelete));
+        let mut close = false;
+        let mut go = false;
+        let m = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.label(RichText::new("Apply changes?").size(20.0).strong().color(WHITE));
+            ui.add_space(6.0);
+            ui.label("These approved actions from the Dry-Run will now be carried out:");
+            ui.add_space(4.0);
+            egui::Grid::new("sum").spacing([16.0, 4.0]).show(ui, |ui| {
+                badge(ui, "Relink", RELINK, true);
+                ui.label(format!("{rel} library entries → new folder, then rescan"));
+                ui.end_row();
+                badge(ui, "Quarantine", DUP, true);
+                ui.label(format!("{qua} files moved to {}", self.cfg.quarantine_dir));
+                ui.end_row();
+                badge(ui, "Delete", MISSING, false);
+                ui.label(RichText::new(format!("{del} files permanently deleted")).color(if del > 0 { MISSING } else { TEXT }));
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            for s in self.services() {
+                if let Some(b) = self.fresh_backup(s) {
+                    ui.label(RichText::new(format!("✔ {} backup {} — {}", s.name(), b.time.format("%H:%M:%S"), b.path)).size(12.0).color(OK));
+                }
+            }
+            if self.demo {
+                ui.label(RichText::new("Sample data: changes are simulated only.").color(NAV_ACTIVE));
+            }
+            ui.add_space(8.0);
+            if del > 0 {
+                ui.checkbox(&mut self.confirm_delete_ok, RichText::new("I understand deleted files cannot be recovered").color(MISSING));
+            }
+            ui.horizontal(|ui| {
+                ui.label("Type APPLY to confirm:");
+                ui.add(egui::TextEdit::singleline(&mut self.confirm_text).desired_width(120.0));
+            });
+            ui.add_space(8.0);
+            let ready = self.confirm_text.trim() == "APPLY" && (del == 0 || self.confirm_delete_ok);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let b = egui::Button::new(RichText::new(format!("Apply {} changes", plan.len())).strong().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(0xc0, 0x3a, 0x3a));
+                    if ui.add_enabled(ready, b).clicked() {
+                        go = true;
+                    }
+                });
+            });
+        });
+        if go {
+            self.confirm_open = false;
+            self.start_apply();
+        } else if m.should_close() || close {
+            self.confirm_open = false;
+            self.log(Level::Info, "Apply cancelled.");
+        }
+    }
+}

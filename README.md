@@ -1,0 +1,176 @@
+# SortCraft
+
+**SortCraft** is a native desktop utility for Windows, macOS and Linux that repairs out-of-sync
+Sonarr and Radarr libraries after a hard-drive failure, a drive-letter change, or a moved media
+folder. It is built with Rust and `eframe`/`egui`, ships as a real desktop window (no browser, no
+Docker, no server), and is licensed under the **GNU General Public License v3.0 or later**.
+
+![SortCraft dashboard](docs/dashboard.png)
+
+## What it does
+
+- **Select Sonarr, Radarr, or both** from the top bar. The blue/indigo accent marks Sonarr and the
+  amber/gold accent marks Radarr throughout the interface.
+- **Backup DBs** creates timestamped copies of `sonarr.db` and `radarr.db` in the backup folder,
+  checks that each copy is a real SQLite database, verifies its SHA-256 checksum, and records the
+  result. If the database file is not reachable from this PC, SortCraft asks the running
+  Sonarr/Radarr service to create its own backup through the v3 API.
+- **Dry-Run Scan** (on by default) fetches series, episodes, episode files and root folders from
+  Sonarr, and movies, movie files and root folders from Radarr. It scans the selected HDD drives and
+  folders for video files and matches them by parsed title, season/episode, year, file size and a
+  quick content hash.
+- **Sync Libraries to Disk** turns matches into proposed relinks (series/movie folder and root
+  folder), then updates Sonarr/Radarr and queues rescan/refresh commands once approved.
+- **Consolidate Duplicates** groups multiple files or duplicate library entries for the same
+  episode/movie. Candidates are ranked with configurable rules: existing file on disk, resolution /
+  quality, valid minimum size, and preferred root folder. Lower-ranked copies can be quarantined or
+  permanently deleted.
+- **Export Audit Log** saves the full audit trail as JSON or CSV. The same audit log is also saved
+  automatically to the app data folder after every operation.
+- **Safety-locked Apply Changes** stays disabled until:
+  1. fresh, verified database backups exist for every selected service;
+  2. a Dry-Run scan has completed for the selected services;
+  3. Dry-Run mode has been switched off; and
+  4. at least one row with a change action is selected.
+
+  Clicking it opens a confirmation dialog that summarizes the actions and requires typing `APPLY`.
+  If any file will be permanently deleted, an additional acknowledgement checkbox is required.
+
+The left navigation rail contains **Dashboard**, **Backups & Safety**, **Drives & Sync**,
+**Duplicates**, **Missing Files**, **Activity Log** and **Settings**. A live console dock at the
+bottom shows Sonarr/Radarr API calls, drive scan progress, warnings and errors. Offline or
+disconnected drives and unreachable APIs are reported in inline banners and per-row error badges.
+
+## Safety before deleting or moving media
+
+SortCraft follows a strict preview-first workflow:
+
+1. Back up the selected service databases (**Backup DBs**).
+2. Run **Dry-Run Scan** with Dry-Run mode on. Nothing is changed while Dry-Run is on.
+3. Review the proposed **Relink**, **Keep & Quarantine**, **Keep & Delete** or **Manual Review**
+   actions. Change any proposed action from the table if needed.
+4. Turn Dry-Run off, select the rows to apply, and press **Apply Changes**.
+5. Confirm in the modal dialog.
+
+Before any media file is moved or deleted, SortCraft re-checks the safety gates. Quarantined files
+are moved into `Quarantine\<Service>\...` (cross-drive moves are copied, size-checked, then the
+original is removed). Deletions are permanent and are only performed after the extra confirmation.
+
+## Downloads and releases
+
+Signed release builds are produced by GitHub Actions and attached to the
+[Releases](https://github.com/Arrestis/sortcraft/releases) page:
+
+| Platform | Package | Notes |
+| --- | --- | --- |
+| Windows 10 / 11 (64-bit) | `SortCraft-<version>-windows-x64.zip` | Recommended for all modern Windows 10 and Windows 11 PCs |
+| Windows 10 (32-bit) | `SortCraft-<version>-windows-x86.zip` | For 32-bit Windows 10 installs |
+| Windows 11 on ARM | `SortCraft-<version>-windows-arm64.zip` | Native ARM64 build |
+| macOS (Intel + Apple Silicon) | `SortCraft-<version>-macos-universal.zip` / `.tar.gz` | Universal binary inside `SortCraft.app`; ad-hoc signed, not notarized |
+| Linux (x86_64) | `SortCraft-<version>-linux-x64.tar.gz` | Generic archive with `install.sh`, `.desktop` file and icon; built on Ubuntu 22.04 (glibc 2.35+) |
+| Debian / Ubuntu (x86_64) | `SortCraft-<version>-linux-x64.deb` | Install with `sudo apt install ./SortCraft-<version>-linux-x64.deb` |
+
+**Windows:** extract the ZIP and run `SortCraft.exe`. Windows 10 and 11 x64 share the same build.
+
+**macOS:** unzip, move `SortCraft.app` to Applications, and open it. Because the build is not
+notarized with an Apple Developer ID, the first launch may need right-click → **Open**, or run
+`xattr -dr com.apple.quarantine /Applications/SortCraft.app`.
+
+**Linux:** unpack the tarball and run `./install.sh` (installs to `~/.local`), or run the binary
+directly. A desktop environment with OpenGL (X11 or Wayland) is required. The `.deb` is built on
+Ubuntu 22.04 and targets glibc 2.35 or newer; the generic tarball can be used on other modern
+distributions.
+
+## Build from source
+
+Requirements: Rust stable (1.85 or newer recommended) and Cargo.
+
+```sh
+git clone https://github.com/Arrestis/sortcraft.git
+cd sortcraft
+cargo build --release
+```
+
+The binary is written to `target/release/sortcraft` (`sortcraft.exe` on Windows).
+
+On Debian/Ubuntu the Linux build needs:
+
+```sh
+sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev libx11-dev \
+  libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev
+```
+
+Run the unit tests with:
+
+```sh
+cargo test
+```
+
+### Screenshot mode
+
+```sh
+sortcraft --screenshot shots/now.png
+```
+
+This opens the window without stealing focus (and behind other windows on Windows), draws about
+120 frames with the built-in sample library, writes the window contents to the PNG file, and exits.
+Without `--screenshot`, the app opens normally.
+
+### Regenerate the icon
+
+The hat icon is original vector-style artwork drawn in code and reused for the title bar, window
+icon, Windows executable icon, macOS app icon and Linux desktop icon.
+
+```sh
+cargo run --example make_icon
+```
+
+## Sonarr / Radarr API usage
+
+SortCraft only talks to the base URLs you configure in **Settings** and sends your API key in the
+`X-Api-Key` header. Keys are stored locally in `config.json` (in `%APPDATA%\SortCraft` on Windows,
+or `$HOME/SortCraft` on macOS/Linux) and are never hardcoded or sent anywhere else.
+
+For Sonarr it reads `/api/v3/series`, `/api/v3/episode?seriesId=...`,
+`/api/v3/episodefile?seriesId=...`, `/api/v3/rootfolder`, and can call `/api/v3/command`
+(`RescanSeries`, `RefreshSeries`, `Backup`). For Radarr it reads `/api/v3/movie`,
+`/api/v3/rootfolder`, and can call `/api/v3/command` (`RescanMovie`, `RefreshMovie`, `Backup`).
+Relinks use `PUT /api/v3/series/{id}` or `PUT /api/v3/movie/{id}` with `moveFiles=false`, adding a
+new root folder first when needed.
+
+## Configuration and data files
+
+All data stays local:
+
+| File | Location | Purpose |
+| --- | --- | --- |
+| `config.json` | `%APPDATA%\SortCraft\config.json` (Windows) or `$HOME/SortCraft/config.json` | URLs, API keys, database paths, HDD drives, quarantine/backup folders, ranking rules |
+| `audit-log.json` | same folder as `config.json` | Full automatic audit history |
+| Database backups | Backup folder (configurable; default `<app data>/Backups`) | Timestamped `sonarr_*.db` / `radarr_*.db` copies |
+| Quarantined media | Quarantine folder (configurable; default `<app data>/Quarantine`) | Lower-ranked duplicate files moved here |
+
+## Known limitations
+
+- Matching uses `SxxEyy`, `NxNN`, title + year and folder-name heuristics. Anime absolute numbering
+  or heavily renamed files may need **Manual Review**.
+- SortCraft never writes directly to the Sonarr/Radarr SQLite databases; all library changes go
+  through the official v3 API so the services stay consistent.
+- If a direct SQLite copy is impossible because the database path is on another machine, the backup
+  uses Sonarr/Radarr's own `Backup` command and verifies the newest service-side backup is fresh.
+- macOS builds are ad-hoc signed rather than notarized with a paid Apple Developer ID.
+- Drive letters are a Windows concept; on macOS/Linux add mount folders instead.
+
+## License
+
+Copyright (C) 2026 SortCraft contributors.
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with this program. If not,
+see <https://www.gnu.org/licenses/>. The full license text is in [LICENSE](LICENSE).

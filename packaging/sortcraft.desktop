@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SortCraft
+Comment=Reconcile and clean up Sonarr and Radarr libraries after a drive failure or path change
+Exec=sortcraft
+Icon=sortcraft
+Terminal=false
+Categories=Utility;AudioVideo;
+Keywords=Sonarr;Radarr;library;relink;duplicates;
+StartupNotify=true

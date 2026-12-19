@@ -1,0 +1,523 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Hash)]
+pub enum Service {
+    Sonarr,
+    Radarr,
+}
+impl Service {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Service::Sonarr => "Sonarr",
+            Service::Radarr => "Radarr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Status {
+    Ok,
+    Relink,
+    Duplicate,
+    Missing,
+}
+impl Status {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Status::Ok => "OK",
+            Status::Relink => "Relink",
+            Status::Duplicate => "Duplicate",
+            Status::Missing => "Missing",
+        }
+    }
+    pub const ALL: [Status; 4] = [Status::Ok, Status::Relink, Status::Duplicate, Status::Missing];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Action {
+    NoChange,
+    Relink,
+    KeepQuarantine,
+    KeepDelete,
+    ManualReview,
+}
+impl Action {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Action::NoChange => "No change",
+            Action::Relink => "Relink",
+            Action::KeepQuarantine => "Keep & Quarantine",
+            Action::KeepDelete => "Keep & Delete",
+            Action::ManualReview => "Manual Review",
+        }
+    }
+    pub fn is_change(&self) -> bool {
+        matches!(self, Action::Relink | Action::KeepQuarantine | Action::KeepDelete)
+    }
+    pub const ALL: [Action; 5] = [
+        Action::NoChange,
+        Action::Relink,
+        Action::KeepQuarantine,
+        Action::KeepDelete,
+        Action::ManualReview,
+    ];
+}
+
+/// One line of the reconciliation table.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Row {
+    pub title: String,
+    pub detail: String,
+    pub service: Service,
+    pub current_path: String,
+    pub found_path: Option<String>,
+    pub status: Status,
+    pub size: u64,
+    pub quality: String,
+    pub res: i32,
+    pub action: Action,
+    pub selected: bool,
+    pub note: String,
+    pub error: Option<String>,
+    pub applied: bool,
+    pub on_disk: bool,
+    pub item_id: i64,
+    pub file_id: Option<i64>,
+    pub item_path: String,
+    pub new_item_path: Option<String>,
+    pub group: Option<String>,
+    pub score: i32,
+    pub hash: Option<String>,
+}
+
+impl Row {
+    pub fn new(service: Service, title: &str, detail: &str) -> Row {
+        Row {
+            title: title.to_string(),
+            detail: detail.to_string(),
+            service,
+            current_path: String::new(),
+            found_path: None,
+            status: Status::Ok,
+            size: 0,
+            quality: String::new(),
+            res: 0,
+            action: Action::NoChange,
+            selected: false,
+            note: String::new(),
+            error: None,
+            applied: false,
+            on_disk: false,
+            item_id: 0,
+            file_id: None,
+            item_path: String::new(),
+            new_item_path: None,
+            group: None,
+            score: 0,
+            hash: None,
+        }
+    }
+    /// The file on disk this row's file action applies to.
+    pub fn target_file(&self) -> &str {
+        self.found_path.as_deref().unwrap_or(&self.current_path)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub time: String,
+    pub operation: String,
+    pub service: String,
+    pub title: String,
+    pub from: String,
+    pub to: String,
+    pub result: String,
+    pub dry_run: bool,
+}
+
+impl AuditEntry {
+    pub fn new(op: &str, service: &str, title: &str, from: &str, to: &str, result: &str, dry_run: bool) -> Self {
+        AuditEntry {
+            time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            operation: op.into(),
+            service: service.into(),
+            title: title.into(),
+            from: from.into(),
+            to: to.into(),
+            result: result.into(),
+            dry_run,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum LoserAction {
+    Quarantine,
+    Delete,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rules {
+    pub prefer_existing: bool,
+    pub w_existing: i32,
+    pub prefer_quality: bool,
+    pub w_quality: i32,
+    pub prefer_valid_size: bool,
+    pub min_size_mb: u64,
+    pub w_size: i32,
+    pub prefer_root: bool,
+    pub preferred_root: String,
+    pub w_root: i32,
+    pub loser_action: LoserAction,
+}
+impl Default for Rules {
+    fn default() -> Self {
+        Rules {
+            prefer_existing: true,
+            w_existing: 1000,
+            prefer_quality: true,
+            w_quality: 100,
+            prefer_valid_size: true,
+            min_size_mb: 100,
+            w_size: 50,
+            prefer_root: true,
+            preferred_root: String::new(),
+            w_root: 75,
+            loser_action: LoserAction::Quarantine,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub sonarr_url: String,
+    pub sonarr_key: String,
+    pub sonarr_db: String,
+    pub radarr_url: String,
+    pub radarr_key: String,
+    pub radarr_db: String,
+    pub drives: Vec<String>,
+    pub quarantine_dir: String,
+    pub backup_dir: String,
+    pub backup_fresh_minutes: i64,
+    pub use_sonarr: bool,
+    pub use_radarr: bool,
+    pub rules: Rules,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let base = app_dir();
+        Config {
+            sonarr_url: "http://localhost:8989".into(),
+            sonarr_key: String::new(),
+            sonarr_db: r"C:\ProgramData\Sonarr\sonarr.db".into(),
+            radarr_url: "http://localhost:7878".into(),
+            radarr_key: String::new(),
+            radarr_db: r"C:\ProgramData\Radarr\radarr.db".into(),
+            drives: vec![],
+            quarantine_dir: base.join("Quarantine").to_string_lossy().into(),
+            backup_dir: base.join("Backups").to_string_lossy().into(),
+            backup_fresh_minutes: 120,
+            use_sonarr: true,
+            use_radarr: true,
+            rules: Rules::default(),
+        }
+    }
+}
+
+pub fn app_dir() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(".")));
+    base.join("SortCraft")
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        app_dir().join("config.json")
+    }
+    pub fn load() -> Config {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) -> Result<PathBuf, String> {
+        let p = Self::path();
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&p, s).map_err(|e| e.to_string())?;
+        Ok(p)
+    }
+    pub fn url(&self, s: Service) -> &str {
+        match s {
+            Service::Sonarr => &self.sonarr_url,
+            Service::Radarr => &self.radarr_url,
+        }
+    }
+    pub fn key(&self, s: Service) -> &str {
+        match s {
+            Service::Sonarr => &self.sonarr_key,
+            Service::Radarr => &self.radarr_key,
+        }
+    }
+    pub fn db(&self, s: Service) -> &str {
+        match s {
+            Service::Sonarr => &self.sonarr_db,
+            Service::Radarr => &self.radarr_db,
+        }
+    }
+    pub fn configured(&self, s: Service) -> bool {
+        !self.url(s).trim().is_empty() && !self.key(s).trim().is_empty()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Info,
+    Api,
+    Scan,
+    Ok,
+    Warn,
+    Error,
+}
+impl Level {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Level::Info => "INFO",
+            Level::Api => "API ",
+            Level::Scan => "SCAN",
+            Level::Ok => " OK ",
+            Level::Warn => "WARN",
+            Level::Error => "ERR ",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BackupRecord {
+    pub service: Service,
+    pub time: chrono::DateTime<chrono::Local>,
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub verified: bool,
+    pub method: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DriveInfo {
+    pub path: String,
+    pub online: bool,
+    pub files: usize,
+    pub bytes: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LibCounts {
+    pub series: usize,
+    pub episode_files: usize,
+    pub movies: usize,
+    pub movie_files: usize,
+    pub sonarr_roots: Vec<String>,
+    pub radarr_roots: Vec<String>,
+}
+
+pub struct ScanOutput {
+    pub rows: Vec<Row>,
+    pub drives: Vec<DriveInfo>,
+    pub counts: LibCounts,
+    pub banners: Vec<(Level, String)>,
+}
+
+pub enum Msg {
+    Log(Level, String),
+    Progress(f32, String),
+    ScanDone(Result<ScanOutput, String>),
+    BackupDone(Vec<BackupRecord>),
+    ApplyRow(usize, Result<String, String>),
+    Audit(AuditEntry),
+    ApplyDone,
+    Conn(Service, Result<String, String>),
+    Banner(Level, String),
+}
+
+/// Sender that also wakes the UI.
+#[derive(Clone)]
+pub struct Tx {
+    pub tx: std::sync::mpsc::Sender<Msg>,
+    pub ctx: eframe::egui::Context,
+}
+impl Tx {
+    pub fn send(&self, m: Msg) {
+        let _ = self.tx.send(m);
+        self.ctx.request_repaint();
+    }
+    pub fn log(&self, l: Level, s: impl Into<String>) {
+        self.send(Msg::Log(l, s.into()));
+    }
+}
+
+pub fn human_size(b: u64) -> String {
+    let b = b as f64;
+    if b >= 1e12 {
+        format!("{:.2} TB", b / 1e12)
+    } else if b >= 1e9 {
+        format!("{:.2} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b > 0.0 {
+        format!("{:.0} KB", b / 1e3)
+    } else {
+        "—".into()
+    }
+}
+
+/// Lower-cased, forward-slash path for comparisons.
+pub fn pkey(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+pub fn path_under(p: &str, root: &str) -> bool {
+    let r = pkey(root);
+    !r.is_empty() && (pkey(p) == r || pkey(p).starts_with(&(r + "/")))
+}
+
+/// Rank duplicate candidates in each group with the configured rules and set proposed actions.
+pub fn consolidate(rows: &mut [Row], rules: &Rules) {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let Some(g) = &r.group {
+            if !r.applied {
+                groups.entry(g.clone()).or_default().push(i);
+            }
+        }
+    }
+    for (_, idx) in groups {
+        for &i in &idx {
+            let r = &rows[i];
+            let mut s = 0;
+            if rules.prefer_existing && r.on_disk {
+                s += rules.w_existing;
+            }
+            if rules.prefer_quality {
+                let q = match r.res {
+                    x if x >= 2160 => 4,
+                    x if x >= 1080 => 3,
+                    x if x >= 720 => 2,
+                    x if x > 0 => 1,
+                    _ => 0,
+                };
+                s += q * rules.w_quality;
+            }
+            if rules.prefer_valid_size && r.size >= rules.min_size_mb * 1_000_000 {
+                s += rules.w_size;
+            }
+            if rules.prefer_root && !rules.preferred_root.trim().is_empty() && path_under(r.target_file(), &rules.preferred_root) {
+                s += rules.w_root;
+            }
+            if pkey(r.target_file()) == pkey(&r.current_path) {
+                s += 1;
+            }
+            rows[i].score = s;
+        }
+        let win = *idx
+            .iter()
+            .max_by_key(|&&i| (rows[i].score, rows[i].size))
+            .unwrap();
+        let win_score = rows[win].score;
+        let win_hash = rows[win].hash.clone();
+        for &i in &idx {
+            let r = &mut rows[i];
+            if r.error.is_some() {
+                r.action = Action::ManualReview;
+                r.selected = false;
+                continue;
+            }
+            if i == win {
+                if pkey(r.target_file()) == pkey(&r.current_path) {
+                    r.action = Action::NoChange;
+                    r.note = format!("Best copy (score {}) — already linked", r.score);
+                } else {
+                    r.action = Action::Relink;
+                    r.note = format!("Best copy (score {}) — relink library to it", r.score);
+                }
+            } else {
+                r.action = match rules.loser_action {
+                    LoserAction::Quarantine => Action::KeepQuarantine,
+                    LoserAction::Delete => Action::KeepDelete,
+                };
+                let same = r.hash.is_some() && r.hash == win_hash;
+                r.note = format!(
+                    "Lower rank (score {} vs {}){}",
+                    r.score,
+                    win_score,
+                    if same { " — identical copy" } else { "" }
+                );
+                if !r.on_disk {
+                    r.action = Action::NoChange;
+                    r.note = "Path no longer exists — nothing to remove".into();
+                }
+            }
+            r.selected = r.action.is_change();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(found: &str, size: u64, res: i32) -> Row {
+        let mut r = Row::new(Service::Radarr, "Glass Meridian", "(2019)");
+        r.current_path = r"G:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv".into();
+        r.found_path = Some(found.into());
+        r.status = Status::Duplicate;
+        r.on_disk = true;
+        r.size = size;
+        r.res = res;
+        r.quality = format!("Bluray-{res}p");
+        r.group = Some("M-1".into());
+        r
+    }
+
+    #[test]
+    fn duplicate_ranking_keeps_best_and_quarantines_losers() {
+        let mut rows = vec![
+            candidate(r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", 9_000_000_000, 1080),
+            candidate(r"F:\Backup\Glass.Meridian.2019.720p.mkv", 2_000_000_000, 720),
+        ];
+        let rules = Rules { preferred_root: r"E:\Movies".into(), ..Rules::default() };
+        consolidate(&mut rows, &rules);
+        assert!(rows[0].score > rows[1].score);
+        assert_eq!(rows[0].action, Action::Relink);
+        assert_eq!(rows[1].action, Action::KeepQuarantine);
+        assert!(rows[0].selected && rows[1].selected);
+
+        let delete_rules = Rules { loser_action: LoserAction::Delete, preferred_root: r"E:\Movies".into(), ..Rules::default() };
+        consolidate(&mut rows, &delete_rules);
+        assert_eq!(rows[0].action, Action::Relink);
+        assert_eq!(rows[1].action, Action::KeepDelete);
+    }
+
+    #[test]
+    fn preferred_root_breaks_ties_between_equal_candidates() {
+        let mut rows = vec![
+            candidate(r"F:\Old Movies\Glass.Meridian.2019.1080p.BluRay.mkv", 9_000_000_000, 1080),
+            candidate(r"E:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", 9_000_000_000, 1080),
+        ];
+        let rules = Rules { w_root: 500, preferred_root: r"E:\Movies".into(), ..Rules::default() };
+        consolidate(&mut rows, &rules);
+        assert_eq!(rows[1].action, Action::Relink);
+        assert_eq!(rows[0].action, Action::KeepQuarantine);
+    }
+}

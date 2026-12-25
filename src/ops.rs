@@ -269,7 +269,8 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
     rec
 }
 
-pub fn backup(cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
+pub fn backup(mut cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
+    cfg.fix_storage(false); // never write into a bare drive root
     let mut out = vec![];
     for s in services {
         tx.send(Msg::Progress(
@@ -454,7 +455,8 @@ fn apply_relink(
 }
 
 /// Apply approved rows. Each entry is (row index, row snapshot).
-pub fn apply(cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
+pub fn apply(mut cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
+    cfg.fix_storage(false); // never quarantine into a bare drive root
     let total = plan.len().max(1);
     let mut done = 0usize;
     let mut rescans: BTreeSet<(u8, i64, String)> = BTreeSet::new();
@@ -913,21 +915,25 @@ fn audit_json(entries: &[AuditEntry]) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-pub fn audit_log_path() -> PathBuf {
-    app_dir().join("audit-log.json")
+pub fn audit_log_path(cfg: &Config) -> PathBuf {
+    cfg.logs_dir().join("audit-log.json")
 }
 
-/// Automatically keeps a full JSON audit log in the local app data folder.
-pub fn save_audit(entries: &[AuditEntry]) -> Result<(), String> {
-    let p = audit_log_path();
+/// Automatically keeps a full JSON audit log in the SortCraft data folder
+/// (on the drive with the most free space by default).
+pub fn save_audit(cfg: &Config, entries: &[AuditEntry]) -> Result<(), String> {
+    let p = audit_log_path(cfg);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     std::fs::write(&p, audit_json(entries)?).map_err(|e| e.to_string())
 }
 
-pub fn load_audit() -> Vec<AuditEntry> {
-    let raw = match std::fs::read_to_string(audit_log_path()) {
+pub fn load_audit(cfg: &Config) -> Vec<AuditEntry> {
+    // Fall back to the location used by older versions.
+    let raw = match std::fs::read_to_string(audit_log_path(cfg))
+        .or_else(|_| std::fs::read_to_string(app_dir().join("audit-log.json")))
+    {
         Ok(s) => s,
         Err(_) => return vec![],
     };

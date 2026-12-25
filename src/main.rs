@@ -4,10 +4,12 @@ mod app;
 mod arr;
 mod demo;
 mod hat;
+mod launch;
 mod model;
 mod ops;
 mod scan;
 mod splash;
+mod storage;
 mod theme;
 
 use eframe::egui;

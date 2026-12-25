@@ -1122,23 +1122,24 @@ impl App {
                 );
             }
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let (fill, tcol) = if can_del {
-                    (MISSING, Color32::WHITE)
-                } else {
-                    (Color32::from_rgb(0x3c, 0x3c, 0x3c), Color32::from_rgb(0xa8, 0xa8, 0xa8))
-                };
-                let label = if del_n > 0 {
-                    format!("🗑  Delete Duplicates ({del_n}) — {} reclaimed", human_size(reclaim))
-                } else {
-                    "🗑  Delete Duplicates".to_string()
-                };
-                let b = egui::Button::new(RichText::new(label).strong().color(tcol))
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, if can_del { MISSING } else { Color32::from_rgb(0x55, 0x55, 0x55) }))
-                    .min_size(egui::vec2(0.0, 32.0))
-                    .sense(if can_del { Sense::click() } else { Sense::hover() });
-                let resp = ui.add_enabled(can_del, b).on_hover_text(if can_del {
+            let only_dry_run_blocks = !can_del
+                && self.dry_run
+                && backup_ok
+                && scan_ok
+                && sync_ok
+                && del_n > 0
+                && self.busy.is_none();
+            let mut arm_now = false;
+            ui.horizontal(|ui| {
+                let radius = if compact { 42.0 } else { 56.0 };
+                let resp = crate::launch::launch_button(
+                    ui,
+                    radius,
+                    can_del,
+                    "DELETE",
+                    if can_del { "ARMED • PRESS TO LAUNCH" } else { "SAFETY LOCKED" },
+                )
+                .on_hover_text(if can_del {
                     "Open the confirmation dialog listing every kept and deleted file and the total space reclaimed."
                 } else {
                     block_reason.as_str()
@@ -1146,12 +1147,72 @@ impl App {
                 if can_del && resp.clicked() {
                     open_confirm = true;
                 }
-                if ui.button("Drives & Sync >").clicked() {
-                    open_drives = true;
-                }
-                let hint = if can_del { "Ready — confirmation required before anything is deleted." } else { block_reason.as_str() };
-                ui.label(RichText::new(hint).size(11.5).color(if can_del { OK } else { TEXT_DIM }));
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("DELETE DUPLICATES")
+                            .size(22.0)
+                            .strong()
+                            .color(if can_del { MISSING } else { WHITE }),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{del_n} lower-ranked {} • {} reclaimed",
+                            if del_n == 1 { "copy" } else { "copies" },
+                            human_size(reclaim)
+                        ))
+                        .size(14.0)
+                        .color(TEXT),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Delete method:").size(12.5).color(TEXT_DIM));
+                        ui.radio_value(&mut self.cfg.delete_mode, DeleteMode::RecycleBin, "Recycle Bin (recoverable)");
+                        ui.radio_value(
+                            &mut self.cfg.delete_mode,
+                            DeleteMode::Permanent,
+                            RichText::new("Permanent delete").color(MISSING),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let hint = if can_del {
+                        "Ready — press the red button. You will see every file and type DELETE before anything is removed."
+                    } else {
+                        block_reason.as_str()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hint).size(12.0).color(if can_del { OK } else { TEXT_DIM }),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if only_dry_run_blocks
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("🔓  Arm — switch Dry-Run off")
+                                            .strong()
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(DUP),
+                                )
+                                .clicked()
+                        {
+                            arm_now = true;
+                        }
+                        if ui.button("Drives & Sync >").clicked() {
+                            open_drives = true;
+                        }
+                    });
+                });
             });
+            if arm_now {
+                self.dry_run = false;
+                self.log(Level::Warn, "Dry-Run mode switched off — Delete Duplicates is armed.");
+            }
         });
         if open_confirm {
             self.confirm_perm_open = true;
@@ -1289,7 +1350,7 @@ impl App {
         ui.label(
             RichText::new(format!(
                 "Every backup, relink, move, quarantine, kept file, manual override, duplicate deletion, reclaimed-space total and API rescan — plus the dry-run plan — is recorded here and saved automatically to {}.",
-                ops::audit_log_path().display()
+                ops::audit_log_path(&self.cfg).display()
             ))
             .size(12.0)
             .color(TEXT_DIM),
@@ -1420,6 +1481,135 @@ impl App {
             *target = p.to_string_lossy().into();
         }
     }
+    /// "Save location": SortCraft's own data goes to the drive with the most free
+    /// space, inside a SortCraft folder — never the root of C:.
+    fn storage_card(&mut self, ui: &mut Ui) {
+        use crate::storage::{drive_of, free_for};
+        let mut repick = false;
+        let mut use_root: Option<String> = None;
+        let mut browse = false;
+        card(ui, |ui| {
+            ui.set_width(ui.available_width().min(820.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Save location").strong().color(WHITE));
+                if self.cfg.storage_auto {
+                    badge(ui, "AUTO • MOST FREE SPACE", OK, true);
+                } else {
+                    badge(ui, "CUSTOM", DUP, true);
+                }
+            });
+            ui.label(
+                RichText::new("Backups, quarantined files, the audit log and exports are kept in one SortCraft folder. By default it goes on the drive with the most free space, never the root of C:.")
+                    .size(12.0)
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(4.0);
+            let before = self.cfg.storage_auto;
+            ui.checkbox(
+                &mut self.cfg.storage_auto,
+                "Automatically use the drive with the most free space",
+            );
+            if self.cfg.storage_auto && !before {
+                repick = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Data folder:").color(TEXT_DIM));
+                ui.label(RichText::new(&self.cfg.data_dir).monospace().size(12.5).color(WHITE));
+                if let Some(f) = free_for(&self.cfg.data_dir, &self.drive_space) {
+                    ui.label(RichText::new(format!("({} free)", human_size(f))).size(12.0).color(OK));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("⟳  Pick the drive with the most space now")
+                    .on_hover_text("Check free space on every local drive again and move the data folder to the roomiest one (existing files are not moved).")
+                    .clicked()
+                {
+                    repick = true;
+                }
+                if ui.button("Choose folder…").clicked() {
+                    browse = true;
+                }
+            });
+            if !self.drive_space.is_empty() {
+                ui.add_space(4.0);
+                let best = self
+                    .drive_space
+                    .iter()
+                    .max_by_key(|d| d.free)
+                    .map(|d| d.root.clone())
+                    .unwrap_or_default();
+                let cur = drive_of(&self.cfg.data_dir).unwrap_or_default();
+                egui::Grid::new("drive_space")
+                    .num_columns(4)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for d in &self.drive_space {
+                            let is_cur = d.root.eq_ignore_ascii_case(&cur);
+                            ui.label(
+                                RichText::new(&d.root)
+                                    .monospace()
+                                    .strong()
+                                    .color(if is_cur { WHITE } else { TEXT_DIM }),
+                            );
+                            let frac = 1.0 - d.free as f32 / d.total.max(1) as f32;
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(220.0)
+                                    .desired_height(10.0)
+                                    .fill(if d.root == best { OK } else { NAV_ACTIVE }),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} free of {}",
+                                    human_size(d.free),
+                                    human_size(d.total)
+                                ))
+                                .size(12.0)
+                                .color(TEXT),
+                            );
+                            ui.horizontal(|ui| {
+                                if d.root == best {
+                                    badge(ui, "MOST SPACE", OK, true);
+                                }
+                                if is_cur {
+                                    badge(ui, "IN USE", NAV_ACTIVE, true);
+                                } else if ui.small_button("Use this drive").clicked() {
+                                    use_root = Some(d.root.clone());
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+        if repick {
+            self.drive_space = crate::storage::fixed_drives();
+            self.cfg.storage_auto = true;
+            self.cfg.fix_storage(true);
+            self.log(
+                Level::Ok,
+                format!("Data folder set to {} (drive with the most free space).", self.cfg.data_dir),
+            );
+        }
+        if let Some(r) = use_root {
+            self.cfg.storage_auto = false;
+            self.cfg
+                .set_data_dir(std::path::PathBuf::from(r).join("SortCraft"));
+            self.log(Level::Info, format!("Data folder set to {}.", self.cfg.data_dir));
+        }
+        if browse {
+            let mut p = String::new();
+            Self::browse_folder(&mut p, "SortCraft data folder");
+            if !p.is_empty() {
+                self.cfg.storage_auto = false;
+                self.cfg.set_data_dir(std::path::PathBuf::from(p));
+                self.cfg.fix_storage(false);
+                self.log(Level::Info, format!("Data folder set to {}.", self.cfg.data_dir));
+            }
+        }
+    }
+
     fn browse_folder(target: &mut String, title: &str) {
         if let Some(p) = rfd::FileDialog::new().set_title(title).pick_folder() {
             *target = p.to_string_lossy().into();
@@ -1571,6 +1761,8 @@ impl App {
             });
         });
         ui.add_space(8.0);
+        self.storage_card(ui);
+        ui.add_space(8.0);
         card(ui, |ui| {
             ui.set_width(ui.available_width().min(820.0));
             let path_w = (ui.available_width() - 210.0).clamp(160.0, 430.0);
@@ -1585,7 +1777,11 @@ impl App {
                                 .desired_width(path_w),
                         );
                         if ui.button("Browse…").clicked() {
+                            let before = self.cfg.quarantine_dir.clone();
                             Self::browse_folder(&mut self.cfg.quarantine_dir, "Quarantine folder");
+                            if before != self.cfg.quarantine_dir {
+                                self.cfg.storage_auto = false;
+                            }
                         }
                     });
                     ui.end_row();
@@ -1596,7 +1792,11 @@ impl App {
                                 .desired_width(path_w),
                         );
                         if ui.button("Browse…").clicked() {
+                            let before = self.cfg.backup_dir.clone();
                             Self::browse_folder(&mut self.cfg.backup_dir, "Backup folder");
+                            if before != self.cfg.backup_dir {
+                                self.cfg.storage_auto = false;
+                            }
                         }
                     });
                     ui.end_row();
@@ -1944,16 +2144,32 @@ impl App {
             let typed = self.confirm_perm_text.trim().eq_ignore_ascii_case("DELETE");
             let ready = typed && !plan.is_empty() && (mode == DeleteMode::RecycleBin || self.confirm_perm_ok);
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(90.0, 30.0))).clicked() {
                     close = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = format!("Delete {} files — reclaim {}", plan.len(), human_size(total));
-                    let b = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
-                        .fill(Color32::from_rgb(0xc0, 0x3a, 0x3a));
-                    if ui.add_enabled(ready, b).clicked() {
+                    let resp = crate::launch::launch_button(
+                        ui,
+                        34.0,
+                        ready,
+                        "LAUNCH",
+                        if ready { "PRESS TO DELETE" } else { "TYPE DELETE" },
+                    )
+                    .on_hover_text(if ready {
+                        "Delete the listed files now."
+                    } else {
+                        "Type DELETE (and tick the box for permanent deletion) to arm."
+                    });
+                    if ready && resp.clicked() {
                         go = true;
                     }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("Delete {} files\nreclaim {}", plan.len(), human_size(total)))
+                            .size(14.0)
+                            .strong()
+                            .color(if ready { MISSING } else { TEXT_DIM }),
+                    );
                 });
             });
         });

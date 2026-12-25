@@ -38,14 +38,18 @@ manual overrides, a Recycle Bin default, and a scalable window layout.
   The **Duplicates** view shows every candidate's exact path, quality, resolution, quality-profile
   rank, size, kept/deleted decision and total space reclaimable. Pick any **Keep** radio button to
   override the automatic choice for that duplicate group; the audit log records the override.
-  **Delete Duplicates** opens a confirmation modal listing every file being kept and every file being
-  deleted, the exact file count, and the total GB/TB reclaimed. Deleted files go to the **Windows
-  Recycle Bin by default**; permanent deletion is opt-in in **Settings → Deletion safety**.
+  **Delete Duplicates** is a big red launch button on a hazard-striped plate. While any safety gate
+  is open it sits under a locked safety cover; once armed, the cover flips open and the button glows.
+  Pressing it opens a confirmation modal listing every file being kept and every file being
+  deleted, the exact file count, and the total GB/TB reclaimed, with a second launch button that
+  arms only after typing `DELETE`. Choose **Recycle Bin** (default, recoverable) or **Permanent
+  delete** right on the Duplicates page or in **Settings → Deletion safety**. When Dry-Run is the
+  only remaining gate, an **Arm** button switches it off from the same panel.
   Immediately after deletion, SortCraft queues Sonarr/Radarr refresh and rescan commands for every
   affected item and records every kept file, deletion, override decision and reclaimed-space total in
   the JSON/CSV audit log, Activity Log view and live console.
 - **Export Audit Log** saves the full audit trail as JSON or CSV. The same audit log is also saved
-  automatically to the app data folder after every operation.
+  automatically to the SortCraft data folder (`Logsudit-log.json`) after every operation.
 - **Safety-locked Apply Changes** stays disabled until:
   1. fresh, verified database backups exist for every selected service;
   2. a Dry-Run scan has completed for the selected services;
@@ -181,9 +185,20 @@ All data stays local:
 | File | Location | Purpose |
 | --- | --- | --- |
 | `config.json` | `%APPDATA%\SortCraft\config.json` (Windows) or `$HOME/SortCraft/config.json` | URLs, API keys, database paths, HDD drives, quarantine/backup folders, ranking rules, Recycle Bin/permanent delete mode, UI scale |
-| `audit-log.json` | same folder as `config.json` | Full automatic audit history (operations, kept/deleted files, overrides, reclaimed space, API rescans) |
-| Database backups | Backup folder (configurable; default `<app data>/Backups`) | Timestamped `sonarr_*.db` / `radarr_*.db` copies |
-| Quarantined media | Quarantine folder (configurable; default `<app data>/Quarantine`) | Lower-ranked duplicate files moved here |
+| `audit-log.json` | `<data folder>\Logsudit-log.json` | Full automatic audit history (operations, kept/deleted files, overrides, reclaimed space, API rescans) |
+| Database backups | `<data folder>\Backups` (configurable) | Timestamped `sonarr_*.db` / `radarr_*.db` copies |
+| Quarantined media | `<data folder>\Quarantine` (configurable) | Lower-ranked duplicate files moved here |
+| Audit exports | `<data folder>\Exports` (default location of the save dialog) | JSON/CSV exports |
+
+### Data folder on the drive with the most free space
+
+SortCraft's data folder is `<drive>:\SortCraft`, created on the **local fixed drive with the most
+free space** (it is never the root of C: or any other drive). The drive is chosen on first run and
+kept; it is picked again automatically if that drive disappears. **Settings → Save location** lists
+every local drive with its free space and lets you re-pick the roomiest drive, choose a specific
+drive, or browse to any folder. Settings from older versions whose backup/quarantine folders were
+left at the old `%APPDATA%` defaults move to the new data folder automatically (existing files are
+not moved, and the old audit log is still read).
 
 ## Known limitations
 

@@ -279,12 +279,18 @@ pub struct Config {
     /// UI scale factor (0.75 - 1.50).
     pub ui_scale: f32,
     pub rules: Rules,
+    /// Keep SortCraft's data on the fixed drive with the most free space.
+    pub storage_auto: bool,
+    /// Folder holding Backups, Quarantine, Logs and Exports (never a drive root).
+    pub data_dir: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let base = app_dir();
+        let base = crate::storage::auto_data_root();
         Config {
+            storage_auto: true,
+            data_dir: base.to_string_lossy().into(),
             sonarr_url: "http://localhost:8989".into(),
             sonarr_key: String::new(),
             sonarr_db: r"C:\ProgramData\Sonarr\sonarr.db".into(),
@@ -320,10 +326,74 @@ impl Config {
         app_dir().join("config.json")
     }
     pub fn load() -> Config {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let raw = std::fs::read_to_string(Self::path()).ok();
+        let mut cfg: Config = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        if let Some(raw) = raw {
+            if !raw.contains("\"storage_auto\"") {
+                // Settings from an older version: folders that were left at the old
+                // defaults on C: (or set to a bare drive root) move to the roomiest drive.
+                let old = app_dir();
+                let is_old = |p: &str| {
+                    crate::storage::is_drive_root(p) || std::path::Path::new(p).starts_with(&old)
+                };
+                cfg.storage_auto = is_old(&cfg.backup_dir) && is_old(&cfg.quarantine_dir);
+                if !cfg.storage_auto {
+                    cfg.data_dir = std::path::Path::new(&cfg.backup_dir)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                }
+            }
+        }
+        cfg.fix_storage(false);
+        cfg
+    }
+
+    /// Makes sure no data folder is a drive root, and (in auto mode) that the data
+    /// folder sits on an existing drive. `repick` forces choosing the drive with the
+    /// most free space again.
+    pub fn fix_storage(&mut self, repick: bool) {
+        use crate::storage::{auto_data_root, drive_exists, is_drive_root};
+        if self.storage_auto
+            && (repick || is_drive_root(&self.data_dir) || !drive_exists(&self.data_dir))
+        {
+            self.set_data_dir(auto_data_root());
+        }
+        if is_drive_root(&self.data_dir) {
+            self.data_dir = std::path::Path::new(&self.data_dir)
+                .join("SortCraft")
+                .to_string_lossy()
+                .into();
+        }
+        if self.storage_auto {
+            let d = PathBuf::from(&self.data_dir);
+            self.backup_dir = d.join("Backups").to_string_lossy().into();
+            self.quarantine_dir = d.join("Quarantine").to_string_lossy().into();
+        }
+        let d = PathBuf::from(&self.data_dir);
+        if is_drive_root(&self.backup_dir) {
+            self.backup_dir = d.join("Backups").to_string_lossy().into();
+        }
+        if is_drive_root(&self.quarantine_dir) {
+            self.quarantine_dir = d.join("Quarantine").to_string_lossy().into();
+        }
+    }
+
+    /// Point every SortCraft data folder at `root`.
+    pub fn set_data_dir(&mut self, root: PathBuf) {
+        self.data_dir = root.to_string_lossy().into();
+        self.backup_dir = root.join("Backups").to_string_lossy().into();
+        self.quarantine_dir = root.join("Quarantine").to_string_lossy().into();
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        PathBuf::from(&self.data_dir).join("Logs")
+    }
+    pub fn exports_dir(&self) -> PathBuf {
+        PathBuf::from(&self.data_dir).join("Exports")
     }
     pub fn save(&self) -> Result<PathBuf, String> {
         let p = Self::path();

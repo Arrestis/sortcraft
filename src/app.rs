@@ -76,6 +76,7 @@ pub struct App {
     frame: u32,
     shot_sent: bool,
     splash_on: bool,
+    drive_space: Vec<crate::storage::DriveSpace>,
     splash_t0: Option<f64>,
 }
 
@@ -347,9 +348,10 @@ impl App {
             shot_sent: false,
             splash_on: shot.is_none() || std::env::args().any(|a| a == "--splash"),
             splash_t0: None,
+            drive_space: crate::storage::fixed_drives(),
         };
         if shot.is_none() {
-            app.audit = ops::load_audit();
+            app.audit = ops::load_audit(&app.cfg);
             app.audit_saved = app.audit.len();
         }
         app.log(
@@ -360,13 +362,21 @@ impl App {
             Level::Info,
             format!("Settings file: {}", Config::path().display()),
         );
+        app.log(
+            Level::Info,
+            format!(
+                "Data folder (backups, quarantine, logs, exports): {}{}",
+                app.cfg.data_dir,
+                if app.cfg.storage_auto { "  — auto: drive with the most free space" } else { "" }
+            ),
+        );
         if !app.audit.is_empty() {
             app.log(
                 Level::Info,
                 format!(
                     "Loaded {} audit entries from {}",
                     app.audit.len(),
-                    ops::audit_log_path().display()
+                    ops::audit_log_path(&app.cfg).display()
                 ),
             );
         }
@@ -845,8 +855,11 @@ impl App {
             "sortcraft-audit-{}.json",
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         );
+        let dir = self.cfg.exports_dir();
+        let _ = std::fs::create_dir_all(&dir);
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Export audit log")
+            .set_directory(&dir)
             .set_file_name(&name)
             .add_filter("JSON", &["json"])
             .add_filter("CSV", &["csv"])
@@ -1697,7 +1710,7 @@ impl eframe::App for App {
         }
         self.pump();
         if self.shot.is_none() && self.audit.len() != self.audit_saved {
-            match ops::save_audit(&self.audit) {
+            match ops::save_audit(&self.cfg, &self.audit) {
                 Ok(_) => self.audit_saved = self.audit.len(),
                 Err(e) => {
                     self.audit_saved = self.audit.len();
@@ -1723,7 +1736,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.shot.is_none() {
             let _ = self.cfg.save();
-            let _ = ops::save_audit(&self.audit);
+            let _ = ops::save_audit(&self.cfg, &self.audit);
         }
     }
 }

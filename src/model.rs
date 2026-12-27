@@ -643,6 +643,9 @@ pub enum Msg {
     Progress(f32, String),
     ScanDone(Result<ScanOutput, String>),
     BackupDone(Vec<BackupRecord>),
+    /// Automatic backup made when Dry-Run was switched off. The number is the arming
+    /// generation it belongs to; a stale generation must never arm live mode.
+    AutoBackupDone(u64, Vec<BackupRecord>),
     ApplyRow(usize, Result<String, String>),
     DeleteDone {
         deleted: usize,

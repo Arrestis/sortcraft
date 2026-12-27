@@ -58,7 +58,22 @@ pub struct App {
     sync_requested: bool,
     drives_info: Vec<DriveInfo>,
     counts: LibCounts,
+    /// Single source of truth for preview vs live mode.
     dry_run: bool,
+    /// The automatic backup started when Dry-Run was switched off is still running.
+    backup_in_flight: bool,
+    /// Arming generation; bumped whenever Dry-Run is switched on or off so a late
+    /// backup completion can be recognised and ignored.
+    arm_generation: u64,
+    /// Last automatic-backup error, shown in the mode banner until dismissed.
+    backup_error: Option<String>,
+    /// When the backup that armed live mode finished.
+    armed_backup_at: Option<chrono::DateTime<chrono::Local>>,
+    safety_lock: SafetyLock,
+    /// At least one approved change is selected (refreshed every frame from the rows).
+    has_pending_changes: bool,
+    /// Test hook (`--fail-backup`, sample data only): the automatic backup reports a failure.
+    demo_fail_backup: bool,
     confirm_open: bool,
     confirm_text: String,
     confirm_delete_ok: bool,
@@ -80,6 +95,50 @@ pub struct App {
     relink_only: bool,
     drive_space: Vec<crate::storage::DriveSpace>,
     splash_t0: Option<f64>,
+}
+
+/// The Safety Lock checklist shown in the sidebar; every live action reads these flags.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct SafetyLock {
+    pub backups_verified: bool,
+    pub dry_run_scan_completed: bool,
+    pub dry_run_switched_off: bool,
+}
+
+/// Banner text for the Dry-Run / live state.
+pub(crate) fn mode_banner_text(
+    dry_run: bool,
+    backup_in_flight: bool,
+    backups_verified: bool,
+    error: Option<&str>,
+) -> (Level, String) {
+    if dry_run {
+        match error {
+            Some(e) => (Level::Error, format!("Dry-Run — Backup failed, live mode not armed: {e}")),
+            None => (Level::Info, "Dry-Run — Preview only (no changes)".into()),
+        }
+    } else if backup_in_flight {
+        (Level::Warn, "Live Mode — Creating database backup before arming...".into())
+    } else if backups_verified {
+        (Level::Ok, "Live Mode — Armed (fresh DB backup verified)".into())
+    } else {
+        (Level::Warn, "Live Mode — Not armed: the database backup is no longer fresh. Switch Dry-Run on and off to make a new one.".into())
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    #[test]
+    fn banner_text_follows_the_state_flags() {
+        assert_eq!(mode_banner_text(true, false, false, None).1, "Dry-Run — Preview only (no changes)");
+        assert_eq!(mode_banner_text(true, true, false, None).1, "Dry-Run — Preview only (no changes)");
+        assert_eq!(mode_banner_text(false, true, false, None).1, "Live Mode — Creating database backup before arming...");
+        assert_eq!(mode_banner_text(false, false, true, None).1, "Live Mode — Armed (fresh DB backup verified)");
+        let (l, t) = mode_banner_text(true, false, false, Some("locked"));
+        assert_eq!(l, Level::Error);
+        assert!(t.contains("locked"));
+    }
 }
 
 const NAV: [(View, &str, &str); 7] = [
@@ -339,6 +398,13 @@ impl App {
             drives_info: vec![],
             counts: LibCounts::default(),
             dry_run: true,
+            backup_in_flight: false,
+            arm_generation: 0,
+            backup_error: None,
+            armed_backup_at: None,
+            safety_lock: SafetyLock::default(),
+            has_pending_changes: false,
+            demo_fail_backup: false,
             confirm_open: false,
             confirm_text: String::new(),
             confirm_delete_ok: false,
@@ -404,8 +470,17 @@ impl App {
                 app.choose_dup_mode(mode, false);
             }
             if args.iter().any(|a| a == "--armed") {
+                // Sample data already has fresh verified backups: show the armed state directly.
                 app.dry_run = false;
+                app.safety_lock.dry_run_switched_off = true;
+                app.safety_lock.backups_verified = true;
+                app.armed_backup_at = Some(chrono::Local::now());
             }
+            app.demo_fail_backup = args.iter().any(|a| a == "--fail-backup");
+            if args.iter().any(|a| a == "--go-live") {
+                app.set_dry_run(false);
+            }
+            app.sync_state();
             if args.iter().any(|a| a == "--confirm-delete") {
                 app.confirm_perm_open = true;
                 app.confirm_perm_text.clear();
@@ -653,12 +728,18 @@ impl App {
     fn post_sync_ready(&self) -> bool {
         self.sync_completed_at.is_some() && self.dup_paths_verified()
     }
+    /// Live actions are armed: Dry-Run off, its backup finished and verified.
+    fn live_armed(&self) -> bool {
+        !self.dry_run
+            && !self.backup_in_flight
+            && self.safety_lock.backups_verified
+            && self.safety_lock.dry_run_switched_off
+    }
     fn can_delete_duplicates(&self) -> bool {
         self.busy.is_none()
-            && self.gate_backup()
-            && self.gate_scan()
+            && self.live_armed()
+            && self.safety_lock.dry_run_scan_completed
             && self.post_sync_ready()
-            && !self.dry_run
             && !self.delete_plan().is_empty()
     }
     fn delete_block_reason(&self) -> String {
@@ -666,8 +747,10 @@ impl App {
             return "A task is already running.".into();
         }
         let mut missing = vec![];
-        if !self.gate_backup() {
-            missing.push("fresh verified database backups");
+        if self.backup_in_flight {
+            missing.push("the automatic database backup to finish");
+        } else if !self.safety_lock.backups_verified {
+            missing.push("a fresh verified database backup (made when Dry-Run is switched off)");
         }
         if !self.gate_scan() {
             missing.push("a completed Dry-Run scan");
@@ -687,12 +770,144 @@ impl App {
             format!("Locked until: {}.", missing.join(", "))
         }
     }
+    /// Computed strictly from state (plus "no other task running", so a second
+    /// click can never start a duplicate apply).
     fn can_apply(&self) -> bool {
-        self.busy.is_none()
-            && self.gate_backup()
-            && self.gate_scan()
-            && !self.dry_run
-            && !self.plan().is_empty()
+        !self.dry_run
+            && !self.backup_in_flight
+            && self.safety_lock.backups_verified
+            && self.safety_lock.dry_run_scan_completed
+            && self.safety_lock.dry_run_switched_off
+            && self.has_pending_changes
+            && self.busy.is_none()
+    }
+
+    /// Refresh derived flags once per frame, before anything is drawn, so the toggle,
+    /// banner, Safety Lock sidebar and Apply button all read the same values.
+    fn sync_state(&mut self) {
+        self.safety_lock.dry_run_scan_completed = self.gate_scan();
+        self.has_pending_changes = !self.plan().is_empty();
+        self.safety_lock.dry_run_switched_off = !self.dry_run;
+        // Backups go stale after the freshness window, or when another service is selected.
+        if self.safety_lock.backups_verified && !self.backup_in_flight && !self.gate_backup() {
+            self.safety_lock.backups_verified = false;
+        }
+    }
+
+    /// The one place Dry-Run is switched. Switching it off starts the automatic
+    /// database backup; switching it on disarms immediately.
+    fn set_dry_run(&mut self, on: bool) {
+        if on == self.dry_run {
+            return;
+        }
+        self.arm_generation += 1;
+        if on {
+            self.dry_run = true;
+            self.safety_lock.dry_run_switched_off = false;
+            self.armed_backup_at = None;
+            if self.backup_in_flight {
+                self.log(Level::Info, "Dry-Run ON — the backup still running will not arm live mode.");
+            } else {
+                self.log(Level::Info, "Dry-Run ON — changes locked.");
+            }
+        } else {
+            self.dry_run = false;
+            self.safety_lock.dry_run_switched_off = true;
+            self.safety_lock.backups_verified = false;
+            self.backup_error = None;
+            self.log(Level::Warn, "Dry-Run OFF — creating a database backup before live actions are armed…");
+            if !self.backup_in_flight {
+                self.start_auto_backup();
+            }
+        }
+        self.tx.ctx.request_repaint();
+    }
+
+    fn start_auto_backup(&mut self) {
+        let services = self.services();
+        if services.is_empty() {
+            self.fail_arming("no service is selected to back up".into());
+            return;
+        }
+        self.backup_in_flight = true;
+        self.log(
+            Level::Info,
+            format!(
+                "Automatic backup of {} database(s) -> {}",
+                services.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "),
+                self.cfg.backup_dir
+            ),
+        );
+        let (cfg, tx, demo, generation) = (self.cfg.clone(), self.tx.clone(), self.demo, self.arm_generation);
+        if demo && self.demo_fail_backup {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let rec = BackupRecord {
+                    service: services[0],
+                    time: chrono::Local::now(),
+                    path: String::new(),
+                    size: 0,
+                    sha256: String::new(),
+                    verified: false,
+                    method: "File copy (sample data)".into(),
+                    error: Some("sample failure: database file is locked".into()),
+                };
+                tx.send(Msg::AutoBackupDone(generation, vec![rec]));
+            });
+            return;
+        }
+        std::thread::spawn(move || ops::auto_backup(cfg, services, demo, generation, tx));
+    }
+
+    /// The automatic backup failed: stay safe, go back to Dry-Run.
+    fn fail_arming(&mut self, why: String) {
+        self.safety_lock.backups_verified = false;
+        self.dry_run = true;
+        self.safety_lock.dry_run_switched_off = false;
+        self.armed_backup_at = None;
+        self.arm_generation += 1;
+        self.log(Level::Error, format!("Automatic backup failed — Dry-Run switched back on: {why}"));
+        self.backup_error = Some(why);
+    }
+
+    fn on_auto_backup_done(&mut self, generation: u64, recs: Vec<BackupRecord>) {
+        self.backup_in_flight = false;
+        let failed: Vec<String> = recs
+            .iter()
+            .filter(|r| !r.verified)
+            .map(|r| format!("{}: {}", r.service.name(), r.error.clone().unwrap_or_else(|| "not verified".into())))
+            .collect();
+        let ok = !recs.is_empty() && failed.is_empty();
+        self.backups.extend(recs);
+        if generation != self.arm_generation || self.dry_run {
+            self.log(
+                Level::Info,
+                "Backup finished after Dry-Run was switched back on — kept in the history, live mode not armed.",
+            );
+            return;
+        }
+        if ok {
+            self.safety_lock.backups_verified = true;
+            let now = chrono::Local::now();
+            self.armed_backup_at = Some(now);
+            self.log(
+                Level::Ok,
+                format!("Database backup verified at {} — live mode armed.", now.format("%H:%M:%S")),
+            );
+        } else {
+            let why = if failed.is_empty() { "no backup was created".to_string() } else { failed.join("; ") };
+            self.fail_arming(why);
+        }
+    }
+
+    /// Mode banner text and colour, computed from state only.
+    pub(crate) fn mode_banner(&self) -> (Level, String) {
+        mode_banner_text(
+            self.dry_run,
+            self.backup_in_flight,
+            self.safety_lock.backups_verified,
+            self.backup_error.as_deref(),
+        )
     }
     fn counts_for(&self, f: impl Fn(&Row) -> bool) -> usize {
         self.rows
@@ -801,7 +1016,7 @@ impl App {
     }
 
     fn start_backup(&mut self) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.backup_in_flight {
             return;
         }
         let s = self.services();
@@ -843,7 +1058,7 @@ impl App {
             return;
         }
         let pending = self.pending_relinks();
-        if pending > 0 && self.busy.is_none() && self.gate_backup() && !self.dry_run {
+        if pending > 0 && self.busy.is_none() && self.live_armed() {
             self.relink_only = true;
             self.confirm_open = true;
             self.confirm_text.clear();
@@ -854,11 +1069,12 @@ impl App {
         self.finish_after();
         if pending > 0 {
             let mut need = vec![];
-            if !self.gate_backup() {
-                need.push("Backup DBs");
-            }
             if self.dry_run {
-                need.push("switch Dry-Run off");
+                need.push("switch Dry-Run off (a database backup is made automatically)");
+            } else if self.backup_in_flight {
+                need.push("wait for the automatic database backup");
+            } else if !self.safety_lock.backups_verified {
+                need.push("make a fresh database backup");
             }
             self.banners.push((
                 Level::Info,
@@ -1036,7 +1252,13 @@ impl App {
                 Msg::BackupDone(recs) => {
                     self.busy = None;
                     self.backups.extend(recs);
+                    // A manual backup in live mode also (re)verifies the safety lock.
+                    if !self.dry_run && !self.backup_in_flight && self.gate_backup() {
+                        self.safety_lock.backups_verified = true;
+                        self.armed_backup_at = Some(chrono::Local::now());
+                    }
                 }
+                Msg::AutoBackupDone(generation, recs) => self.on_auto_backup_done(generation, recs),
                 Msg::ApplyRow(i, r) => {
                     if let Some(row) = self.rows.get_mut(i) {
                         match r {
@@ -1056,7 +1278,7 @@ impl App {
                     reclaimed,
                 } => {
                     self.busy = None;
-                    self.dry_run = true;
+                    self.set_dry_run(true);
                     self.last_reclaimed = reclaimed;
                     self.confirm_perm_ok = false;
                     let mode = self.cfg.delete_mode.label();
@@ -1112,7 +1334,7 @@ impl App {
                 Msg::ApplyDone => {
                     self.busy = None;
                     self.relink_only = false;
-                    self.dry_run = true;
+                    self.set_dry_run(true);
                     let ok = self.rows.iter().filter(|r| r.applied).count();
                     let err = self.rows.iter().filter(|r| r.error.is_some()).count();
                     self.log(
@@ -1518,11 +1740,15 @@ impl App {
 
     /// The conditions that unlock Apply / Delete Duplicates.
     fn gate_list(&self, ui: &mut Ui, compact: bool) {
+        let sl = self.safety_lock;
         let gates = [
-            (self.gate_backup(), "Fresh DB backups verified"),
-            (self.gate_scan(), "Dry-Run scan completed"),
+            (
+                sl.backups_verified,
+                if self.backup_in_flight { "Creating DB backup…" } else { "Fresh DB backups verified" },
+            ),
+            (sl.dry_run_scan_completed, "Dry-Run scan completed"),
             (self.post_sync_ready(), "Post-sync paths verified"),
-            (!self.dry_run, "Dry-Run mode switched off"),
+            (sl.dry_run_switched_off, "Dry-Run mode switched off"),
         ];
         let sz = if compact { 11.0 } else { 13.5 };
         for (ok, t) in gates {
@@ -1736,18 +1962,19 @@ impl App {
                 .fill(fill)
                 .stroke(Stroke::new(1.0_f32, if can { OK } else { Color32::from_rgb(0x55, 0x55, 0x55) }))
                 .corner_radius(4)
-                .min_size(egui::vec2(166.0, 36.0))
-                .sense(if can { Sense::click() } else { Sense::hover() });
-            let mut resp = ui.add(btn);
-            if !can {
-                resp = resp.on_hover_ui(|ui| {
-                    ui.label(RichText::new("Apply is safety-locked until:").strong());
-                    self.gate_list(ui, false);
-                    if n == 0 {
-                        ui.label(RichText::new("…and at least one row is selected with a change action.").color(TEXT_DIM));
-                    }
-                });
-            }
+                .min_size(egui::vec2(166.0, 36.0));
+            let pending = self.has_pending_changes;
+            let in_flight = self.backup_in_flight;
+            let resp = ui.add_enabled(can, btn).on_disabled_hover_ui(|ui| {
+                ui.label(RichText::new("Apply is safety-locked until:").strong());
+                self.gate_list(ui, false);
+                if in_flight {
+                    ui.label(RichText::new("…the automatic database backup has finished.").color(DUP));
+                }
+                if !pending {
+                    ui.label(RichText::new("…and at least one row is selected with a change action.").color(TEXT_DIM));
+                }
+            });
             if can && resp.clicked() {
                 self.relink_only = false;
                 self.confirm_open = true;
@@ -1758,20 +1985,25 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let was = self.dry_run;
-                    toggle_switch(ui, &mut self.dry_run, NAV_ACTIVE)
-                        .on_hover_text("While Dry-Run is on, nothing on disk or in Sonarr/Radarr can be changed.");
+                    // Draw from state; a click only requests a change through set_dry_run.
+                    let mut shown = self.dry_run;
+                    let clicked = toggle_switch(ui, &mut shown, NAV_ACTIVE)
+                        .on_hover_text("While Dry-Run is on, nothing on disk or in Sonarr, Radarr, Plex or Jellyfin can be changed. Switching it off makes a database backup first.")
+                        .clicked();
                     ui.label(RichText::new("Dry-Run").strong().color(if self.dry_run { NAV_ACTIVE } else { TEXT_DIM }));
-                    if was != self.dry_run {
-                        let msg = if self.dry_run {
-                            "Dry-Run mode ON — changes locked."
-                        } else {
-                            "Dry-Run mode OFF — Apply and Delete Duplicates can be armed once backups, scan and sync are complete."
-                        };
-                        self.log(Level::Info, msg);
+                    if clicked {
+                        self.set_dry_run(shown);
                     }
                 });
-                let (t, c) = if self.dry_run { ("Preview only — nothing changes", TEXT_DIM) } else { ("Armed — changes possible", DUP) };
+                let (t, c) = if self.dry_run {
+                    ("Preview only — nothing changes", TEXT_DIM)
+                } else if self.backup_in_flight {
+                    ("Backing up databases…", DUP)
+                } else if self.safety_lock.backups_verified {
+                    ("Armed — fresh backup verified", OK)
+                } else {
+                    ("Live — not armed", MISSING)
+                };
                 ui.label(RichText::new(t).size(11.0).color(c));
             });
         });
@@ -1818,6 +2050,10 @@ impl eframe::App for App {
             }
         }
         self.pump();
+        self.sync_state();
+        if self.backup_in_flight {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         if self.shot.is_none() && self.audit.len() != self.audit_saved {
             match ops::save_audit(&self.cfg, &self.audit) {
                 Ok(_) => self.audit_saved = self.audit.len(),

@@ -269,7 +269,19 @@ fn backup_one(cfg: &Config, s: Service, tx: &Tx) -> BackupRecord {
     rec
 }
 
-pub fn backup(mut cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
+pub fn backup(cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
+    let out = backup_records(cfg, services, demo, &tx);
+    tx.send(Msg::BackupDone(out));
+}
+
+/// Automatic backup when Dry-Run is switched off; reports back with its generation.
+pub fn auto_backup(cfg: Config, services: Vec<Service>, demo: bool, generation: u64, tx: Tx) {
+    let out = backup_records(cfg, services, demo, &tx);
+    tx.send(Msg::AutoBackupDone(generation, out));
+}
+
+fn backup_records(mut cfg: Config, services: Vec<Service>, demo: bool, tx: &Tx) -> Vec<BackupRecord> {
+    let tx = tx.clone();
     cfg.fix_storage(false); // never write into a bare drive root
     let mut out = vec![];
     for s in services {
@@ -347,7 +359,7 @@ pub fn backup(mut cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
         out.push(rec);
     }
     tx.send(Msg::Progress(1.0, "Backups finished".into()));
-    tx.send(Msg::BackupDone(out));
+    out
 }
 
 fn quarantine_dest(qdir: &str, s: Service, file: &str) -> PathBuf {

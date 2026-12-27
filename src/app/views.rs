@@ -393,7 +393,53 @@ fn summary_chip(ui: &mut Ui, label: &str, value: String, color: Color32) {
 }
 
 impl App {
+    /// Mode banner: always drawn from the Dry-Run / backup / Safety Lock state.
+    fn mode_banner_ui(&mut self, ui: &mut Ui) {
+        let (l, t) = self.mode_banner();
+        let (col, icon) = match l {
+            Level::Error => (MISSING, "⛔"),
+            Level::Warn => (DUP, "⏳"),
+            Level::Ok => (OK, "🔓"),
+            _ => (NAV_ACTIVE, "🔒"),
+        };
+        let mut dismiss = false;
+        Frame::new()
+            .fill(col.gamma_multiply(0.12))
+            .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.7)))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon).color(col).size(14.0));
+                    ui.label(RichText::new(t).color(WHITE).strong());
+                    if let Some(at) = self.armed_backup_at.filter(|_| self.live_armed()) {
+                        ui.label(RichText::new(format!("backup {}", at.format("%H:%M:%S"))).size(12.0).color(TEXT_DIM));
+                    }
+                    if self.backup_in_flight {
+                        ui.add(egui::Spinner::new().size(14.0).color(col));
+                    }
+                    if self.backup_error.is_some() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("✖").color(TEXT_DIM)).frame(false))
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    }
+                });
+            });
+        if dismiss {
+            self.backup_error = None;
+        }
+        ui.add_space(4.0);
+    }
+
     fn banners_ui(&mut self, ui: &mut Ui) {
+        self.mode_banner_ui(ui);
         let mut remove = None;
         let n = self.banners.len();
         for i in (n.saturating_sub(3)..n).rev() {
@@ -855,7 +901,7 @@ impl App {
     #[allow(dead_code)]
     fn post_sync_strip(&mut self, ui: &mut Ui) {
         let sync_ok = self.post_sync_ready();
-        let backup_ok = self.gate_backup();
+        let backup_ok = self.safety_lock.backups_verified;
         let scan_ok = self.gate_scan();
         let groups = self.duplicate_group_count();
         let kept = self.kept_rows().len();
@@ -1284,9 +1330,9 @@ impl App {
         let del_n = plan.len();
         let reclaim: u64 = plan.iter().map(|(_, r)| r.size).sum();
         let sync_ok = self.post_sync_ready();
-        let backup_ok = self.gate_backup();
+        let backup_ok = self.safety_lock.backups_verified;
         let scan_ok = self.gate_scan();
-        let armed = !self.dry_run;
+        let armed = self.live_armed();
         let can_del = self.can_delete_duplicates();
         let block_reason = self.delete_block_reason();
         let mode = self.cfg.delete_mode;
@@ -1367,7 +1413,6 @@ impl App {
             ui.add_space(6.0);
             let only_dry_run_blocks = !can_del
                 && self.dry_run
-                && backup_ok
                 && scan_ok
                 && sync_ok
                 && del_n > 0
@@ -1443,7 +1488,7 @@ impl App {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("🔓  Arm — switch Dry-Run off")
+                                        RichText::new("🔓  Arm — switch Dry-Run off (backs up first)")
                                             .strong()
                                             .color(Color32::BLACK),
                                     )
@@ -1460,8 +1505,7 @@ impl App {
                 });
             });
             if arm_now {
-                self.dry_run = false;
-                self.log(Level::Warn, "Dry-Run mode switched off — Delete Duplicates is armed.");
+                self.set_dry_run(false);
             }
         });
         if let Some(m) = pick_mode {

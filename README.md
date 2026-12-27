@@ -90,6 +90,24 @@ before anything is changed. Plex/Jellyfin files are matched to the scanned drive
 (with size as a tie-breaker). Copies that Sonarr/Radarr already track are cleaned up through those
 rows, so the same file is never handled twice.
 
+### Dry-Run switch and automatic database backup
+
+The Dry-Run switch, the mode banner, the **Safety Lock** list in the sidebar and **Apply Changes**
+all read the same state, so they always agree.
+
+- **Switching Dry-Run off** immediately ticks "Dry-Run mode switched off" and starts a background
+  backup of every selected database (Sonarr, Radarr, Plex, Jellyfin). The window stays
+  responsive. The banner reads *Live Mode — Creating database backup before arming...* and Apply
+  stays locked.
+- **When the backup is verified**, the banner reads *Live Mode — Armed (fresh DB backup verified)*
+  with the backup time. Apply unlocks once a Dry-Run scan is complete and at least one change is
+  selected.
+- **If the backup fails**, SortCraft switches Dry-Run back on, shows the error in the banner and
+  logs it in the console.
+- **Switching Dry-Run back on** (even while the backup is running) disarms immediately. A backup
+  that finishes later is kept in the history but never arms live mode.
+- With Dry-Run on, the banner reads *Dry-Run — Preview only (no changes)*.
+
 The left navigation rail contains **Dashboard**, **Backups & Safety**, **Drives & Sync**,
 **Duplicates**, **Missing Files**, **Activity Log** and **Settings**. A live console dock at the
 bottom shows Sonarr/Radarr API calls, drive scan progress, warnings and errors. Offline or

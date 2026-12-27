@@ -93,7 +93,7 @@ fn draw_rows_table(ui: &mut Ui, id: &str, rows: &mut [Row], vis: &[usize], locke
                                         ui,
                                         r.service.name(),
                                         service_color(r.service),
-                                        r.service == Service::Radarr,
+                                        svc_dark(r.service),
                                     );
                                 });
                                 row.col(|ui| {
@@ -294,7 +294,7 @@ fn draw_duplicates_table(
                                     }
                                 });
                                 row.col(|ui| {
-                                    badge(ui, r.service.name(), service_color(r.service), r.service == Service::Radarr);
+                                    badge(ui, r.service.name(), service_color(r.service), svc_dark(r.service));
                                 });
                                 row.col(|ui| {
                                     let p = r.target_file().to_string();
@@ -544,16 +544,209 @@ impl App {
         );
     }
 
+    /// Three tiles: Consolidate / Delete / Both. Returns the tile clicked.
+    fn dup_mode_tiles(&self, ui: &mut Ui, tile_w: f32) -> Option<LoserAction> {
+        let mut out = None;
+        let cur = self.cfg.rules.loser_action;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (m, icon, title, sub, col) in [
+                (LoserAction::Quarantine, "📦", "Consolidate", "move extra copies to Quarantine", DUP),
+                (LoserAction::Delete, "🗑", "Delete", "delete extra copies", MISSING),
+                (LoserAction::Both, "♻", "Both", "delete exact copies, quarantine the rest", Color32::from_rgb(0xff, 0x6a, 0x4a)),
+            ] {
+                let on = cur == m;
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile_w, 54.0), Sense::click());
+                let p = ui.painter();
+                p.rect(
+                    rect,
+                    5.0,
+                    if on { col.gamma_multiply(0.18) } else if resp.hovered() { Color32::from_rgb(0x33, 0x33, 0x33) } else { Color32::from_rgb(0x26, 0x26, 0x26) },
+                    Stroke::new(if on { 2.0_f32 } else { 1.0_f32 }, if on { col } else { CARD_BORDER }),
+                    StrokeKind::Inside,
+                );
+                // radio dot
+                let c = egui::pos2(rect.left() + 16.0, rect.center().y);
+                p.circle_stroke(c, 7.0, Stroke::new(1.5_f32, if on { col } else { TEXT_DIM }));
+                if on {
+                    p.circle_filled(c, 4.0, col);
+                }
+                p.text(
+                    egui::pos2(rect.left() + 32.0, rect.top() + 16.0),
+                    Align2::LEFT_CENTER,
+                    format!("{icon}  {title}"),
+                    FontId::proportional(14.0),
+                    if on { WHITE } else { TEXT },
+                );
+                let sub_g = ui.painter().layout(
+                    sub.to_string(),
+                    FontId::proportional(11.0),
+                    TEXT_DIM,
+                    tile_w - 40.0,
+                );
+                ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.top() + 26.0), sub_g, TEXT_DIM);
+                if resp.on_hover_text(m.describe()).clicked() {
+                    out = Some(m);
+                }
+            }
+        });
+        out
+    }
+
+    /// "What do you want to do?" — the two main jobs side by side.
+    fn workflow_panel(&mut self, ui: &mut Ui) {
+        let gap = 10.0;
+        let full = ui.available_width();
+        let stacked = full < 980.0;
+        let w = if stacked { full } else { ((full - gap) / 2.0).floor() };
+        let relinks = self.pending_relinks();
+        let missing = self.counts_for(|r| r.status == Status::Missing);
+        let groups = self.duplicate_group_count();
+        let plan = self.delete_plan();
+        let extra = plan.len();
+        let reclaim: u64 = plan
+            .iter()
+            .filter(|(_, r)| r.action != Action::KeepQuarantine)
+            .map(|(_, r)| r.size)
+            .sum();
+        let idle = self.busy.is_none();
+        let mut do_scan = false;
+        let mut do_relink = false;
+        let mut pick: Option<LoserAction> = None;
+        let mut open_dups = false;
+        let mut card1 = |ui: &mut Ui, this: &mut App| {
+            card(ui, |ui| {
+                ui.set_width(w - 30.0);
+                ui.set_min_height(118.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("1").size(13.0).strong().color(Color32::BLACK).background_color(RELINK));
+                    ui.label(RichText::new("Scan drives & relink libraries").size(15.0).strong().color(WHITE));
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(RichText::new("Libraries:").size(12.5).color(TEXT_DIM));
+                    for s in Service::ALL {
+                        let col = service_color(s);
+                        let on = this.cfg.uses(s);
+                        let txt = RichText::new(s.name()).size(13.0).color(if on { col } else { TEXT_DIM });
+                        ui.checkbox(this.cfg.use_mut(s), txt)
+                            .on_hover_text(format!("Include {} in the scan and relink", s.name()));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Drives:").size(12.5).color(TEXT_DIM));
+                    if this.drives_info.is_empty() && this.cfg.drives.is_empty() {
+                        ui.label(RichText::new("none yet — add them in Settings").size(12.0).color(DUP));
+                    } else if !this.drives_info.is_empty() {
+                        for d in &this.drives_info {
+                            badge(ui, &d.path, if d.online { Color32::from_rgb(0x3a, 0x3a, 0x3a) } else { MISSING }, false)
+                                .on_hover_text(if d.online { format!("{} video files", d.files) } else { "offline".to_string() });
+                        }
+                    } else {
+                        for d in &this.cfg.drives {
+                            badge(ui, d, Color32::from_rgb(0x3a, 0x3a, 0x3a), false);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let b = egui::Button::new(RichText::new("🔍  Scan drives").color(Color32::BLACK).strong())
+                        .fill(NAV_ACTIVE)
+                        .min_size(egui::vec2(130.0, 30.0));
+                    if ui.add_enabled(idle, b).on_hover_text("Dry-Run: nothing is changed").clicked() {
+                        do_scan = true;
+                    }
+                    let b = egui::Button::new(
+                        RichText::new(if relinks > 0 { format!("🔄  Relink libraries ({relinks})") } else { "🔄  Relink libraries".into() })
+                            .color(Color32::BLACK)
+                            .strong(),
+                    )
+                    .fill(RELINK)
+                    .min_size(egui::vec2(150.0, 30.0));
+                    if ui.add_enabled(idle, b).on_hover_text("Shows every relink and asks before changing Sonarr, Radarr, Plex or Jellyfin").clicked() {
+                        do_relink = true;
+                    }
+                    ui.label(
+                        RichText::new(if this.scan_done_at.is_some() {
+                            format!("{relinks} to relink • {missing} missing")
+                        } else {
+                            "not scanned yet".into()
+                        })
+                        .size(12.0)
+                        .color(if relinks > 0 { RELINK } else { TEXT_DIM }),
+                    );
+                });
+            });
+        };
+        let mut card2 = |ui: &mut Ui, this: &mut App| {
+            card(ui, |ui| {
+                ui.set_width(w - 30.0);
+                ui.set_min_height(118.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("2").size(13.0).strong().color(Color32::BLACK).background_color(DUP));
+                    ui.label(RichText::new("Duplicates — what should happen to the extra copies?").size(15.0).strong().color(WHITE));
+                });
+                ui.add_space(4.0);
+                let tile_w = ((w - 30.0 - 16.0) / 3.0).floor();
+                pick = this.dup_mode_tiles(ui, tile_w);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let b = egui::Button::new(RichText::new("🚀  Review & launch").color(Color32::WHITE).strong())
+                        .fill(Color32::from_rgb(0xc8, 0x22, 0x22))
+                        .min_size(egui::vec2(150.0, 30.0));
+                    if ui.add(b).clicked() {
+                        open_dups = true;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{groups} groups • {extra} extra copies • {}",
+                            if reclaim > 0 { format!("{} freed", human_size(reclaim)) } else { "nothing deleted".into() }
+                        ))
+                        .size(12.0)
+                        .color(if extra > 0 { DUP } else { TEXT_DIM }),
+                    );
+                });
+            });
+        };
+        if stacked {
+            card1(ui, self);
+            ui.add_space(gap);
+            card2(ui, self);
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| card1(ui, self));
+                ui.vertical(|ui| card2(ui, self));
+            });
+        }
+        if do_scan {
+            self.start_scan(After::Nothing);
+        }
+        if do_relink {
+            self.relink_action();
+        }
+        if let Some(m) = pick {
+            self.choose_dup_mode(m, false);
+        }
+        if open_dups {
+            self.view = View::Duplicates;
+        }
+    }
+
     fn dashboard(&mut self, ui: &mut Ui) {
         if self.rows.is_empty() && self.busy.is_none() {
+            self.workflow_panel(ui);
             self.empty_state(ui);
             return;
         }
-        if ui.available_height() < 560.0 {
+        if ui.available_height() < 700.0 {
             egui::ScrollArea::vertical()
                 .id_salt("dash_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    self.workflow_panel(ui);
+                    ui.add_space(8.0);
                     self.dashboard_stats(ui);
                     ui.add_space(8.0);
                     let w = ui.available_width();
@@ -566,6 +759,8 @@ impl App {
                     );
                 });
         } else {
+            self.workflow_panel(ui);
+            ui.add_space(8.0);
             self.dashboard_stats(ui);
             ui.add_space(8.0);
             self.rows_table(ui, "dash", |_| true);
@@ -583,7 +778,10 @@ impl App {
             c(Status::Duplicate),
             c(Status::Missing),
         ];
-        let cards: [(String, &str, String, Color32); 6] = [
+        let plex_sub = format!("{} library folders", self.counts.plex_libs.len());
+        let jf_sub = format!("{} library folders", self.counts.jellyfin_libs.len());
+        let mut cards: Vec<(String, &str, String, Color32)> = vec![];
+        let base: [(String, &str, String, Color32); 6] = [
             (
                 self.counts.series.to_string(),
                 "Sonarr series",
@@ -624,8 +822,19 @@ impl App {
                 MISSING,
             ),
         ];
-        let cols = if ui.available_width() >= 760.0 {
-            6
+        let [b0, b1, b2, b3, b4, b5] = base;
+        cards.push(b0);
+        cards.push(b1);
+        if self.cfg.use_plex {
+            cards.push((self.counts.plex_items.to_string(), "Plex files", plex_sub, PLEX));
+        }
+        if self.cfg.use_jellyfin {
+            cards.push((self.counts.jellyfin_items.to_string(), "Jellyfin files", jf_sub, JELLYFIN));
+        }
+        cards.extend([b2, b3, b4, b5]);
+        let n = cards.len();
+        let cols = if ui.available_width() >= 110.0 * n as f32 {
+            n
         } else if ui.available_width() >= 480.0 {
             3
         } else {
@@ -641,10 +850,9 @@ impl App {
             });
             ui.add_space(6.0);
         }
-        ui.add_space(10.0);
-        self.post_sync_strip(ui);
     }
 
+    #[allow(dead_code)]
     fn post_sync_strip(&mut self, ui: &mut Ui) {
         let sync_ok = self.post_sync_ready();
         let backup_ok = self.gate_backup();
@@ -732,6 +940,8 @@ impl App {
                     ui.selectable_value(&mut self.filter_service, None, "All services");
                     ui.selectable_value(&mut self.filter_service, Some(Service::Sonarr), "Sonarr");
                     ui.selectable_value(&mut self.filter_service, Some(Service::Radarr), "Radarr");
+                    ui.selectable_value(&mut self.filter_service, Some(Service::Plex), "Plex");
+                    ui.selectable_value(&mut self.filter_service, Some(Service::Jellyfin), "Jellyfin");
                 });
             ui.add_space(6.0);
             let total = self.counts_for(|r| extra(r));
@@ -810,18 +1020,22 @@ impl App {
             );
             ui.add_space(10.0);
             let w = ((ui.available_width() - 24.0) / 3.0).max(260.0);
-            ui.horizontal_top(|ui| {
-                for s in [Service::Sonarr, Service::Radarr] {
-                    let selected = match s {
-                        Service::Sonarr => self.cfg.use_sonarr,
-                        Service::Radarr => self.cfg.use_radarr,
-                    };
+            ui.horizontal_wrapped(|ui| {
+                for s in Service::ALL {
+                    let selected = self.cfg.uses(s);
+                    if !s.is_arr() && !selected {
+                        continue;
+                    }
                     card(ui, |ui| {
                         ui.set_width(w - 30.0);
                         ui.set_min_height(150.0);
                         ui.horizontal(|ui| {
-                            badge(ui, s.name(), service_color(s), s == Service::Radarr);
-                            ui.label(RichText::new(format!("{}.db", s.name().to_lowercase())).strong().color(WHITE));
+                            badge(ui, s.name(), service_color(s), svc_dark(s));
+                            let file = std::path::Path::new(self.cfg.db(s))
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            ui.add(egui::Label::new(RichText::new(file).strong().color(WHITE)).truncate());
                             if !selected {
                                 ui.label(RichText::new("(not selected)").color(TEXT_DIM));
                             }
@@ -871,7 +1085,7 @@ impl App {
                     ui.end_row();
                     for b in self.backups.iter().rev() {
                         ui.label(b.time.format("%Y-%m-%d %H:%M:%S").to_string());
-                        badge(ui, b.service.name(), service_color(b.service), b.service == Service::Radarr);
+                        badge(ui, b.service.name(), service_color(b.service), svc_dark(b.service));
                         if b.verified {
                             badge(ui, "Verified", OK, true);
                         } else {
@@ -893,10 +1107,31 @@ impl App {
     fn drives_view(&mut self, ui: &mut Ui) {
         section_title(ui, "Drives & Sync");
         ui.label(
-            RichText::new("Library entries are matched to video files on these drives by title, season/episode or year, and file size. Relinks update the series/movie folder and root folder, then ask Sonarr/Radarr to rescan.")
+            RichText::new("Library entries are matched to video files on these drives by title, season/episode or year, file name and size. Sonarr/Radarr relinks update the series/movie folder and root folder; Plex/Jellyfin relinks repoint the library folder. Every changed library is rescanned afterwards.")
                 .color(TEXT_DIM),
         );
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        let mut libs: Vec<(Service, String)> = vec![];
+        if self.cfg.use_plex {
+            libs.extend(self.counts.plex_libs.iter().map(|l| (Service::Plex, l.clone())));
+        }
+        if self.cfg.use_jellyfin {
+            libs.extend(self.counts.jellyfin_libs.iter().map(|l| (Service::Jellyfin, l.clone())));
+        }
+        if !libs.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Media server library folders:").size(12.5).color(TEXT_DIM));
+                for (s, l) in &libs {
+                    let folder = l.rsplit(" — ").next().unwrap_or(l);
+                    let online = std::path::Path::new(folder).exists() || self.demo && !folder.starts_with("G:");
+                    badge(ui, s.name(), service_color(*s), svc_dark(*s));
+                    ui.label(RichText::new(l).size(12.5).color(if online { TEXT } else { MISSING }))
+                        .on_hover_text(if online { "Folder found" } else { "Folder offline or moved — Relink Libraries will repoint it" });
+                    ui.add_space(8.0);
+                }
+            });
+        }
+        ui.add_space(6.0);
         let drives: Vec<DriveInfo> = if self.drives_info.is_empty() {
             self.cfg
                 .drives
@@ -1057,6 +1292,7 @@ impl App {
         let mode = self.cfg.delete_mode;
         let last_summary = self.last_delete_summary.clone();
         let mut open_confirm = false;
+        let mut pick_mode: Option<LoserAction> = None;
         let mut rerank = false;
         let mut open_drives = false;
         ui.horizontal_wrapped(|ui| {
@@ -1087,13 +1323,14 @@ impl App {
                 );
                 badge(ui, &format!("{groups} groups"), NAV_ACTIVE, true);
                 badge(ui, &format!("{kept} kept"), OK, true);
-                badge(ui, &format!("{del_n} to delete"), MISSING, false);
+                badge(ui, &format!("{del_n} extra copies"), MISSING, false);
                 badge(
                     ui,
                     &format!("{} reclaimable", human_size(reclaim)),
                     DUP,
                     true,
-                );
+                )
+                .on_hover_text("Space freed if every extra copy is deleted. Copies moved to Quarantine still use space until you empty the Quarantine folder.");
                 badge(
                     ui,
                     &format!("Mode: {}", mode.label()),
@@ -1108,6 +1345,12 @@ impl App {
                     "Change Recycle Bin / permanent deletion in Settings > Deletion safety.",
                 );
             });
+            ui.add_space(6.0);
+            ui.label(RichText::new("What should happen to the extra copies?").size(13.0).strong().color(WHITE));
+            let tile_w = ((ui.available_width() - 16.0) / 3.0).clamp(150.0, 300.0).floor();
+            if let Some(m) = self.dup_mode_tiles(ui, tile_w) {
+                pick_mode = Some(m);
+            }
             ui.add_space(3.0);
             ui.label(
                 RichText::new("Default retention: verified file on disk > higher resolution & quality-profile rank > larger valid file size. Pick any radio under Keep to override.")
@@ -1136,7 +1379,7 @@ impl App {
                     ui,
                     radius,
                     can_del,
-                    "DELETE",
+                    "LAUNCH",
                     if can_del { "ARMED • PRESS TO LAUNCH" } else { "SAFETY LOCKED" },
                 )
                 .on_hover_text(if can_del {
@@ -1150,17 +1393,24 @@ impl App {
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.add_space(4.0);
+                    let lm = self.cfg.rules.loser_action;
                     ui.label(
-                        RichText::new("DELETE DUPLICATES")
-                            .size(22.0)
-                            .strong()
-                            .color(if can_del { MISSING } else { WHITE }),
+                        RichText::new(match lm {
+                            LoserAction::Quarantine => "CONSOLIDATE DUPLICATES",
+                            LoserAction::Delete => "DELETE DUPLICATES",
+                            LoserAction::Both => "CONSOLIDATE + DELETE",
+                        })
+                        .size(22.0)
+                        .strong()
+                        .color(if can_del { MISSING } else { WHITE }),
                     );
+                    let q_n = plan.iter().filter(|(_, r)| r.action == Action::KeepQuarantine).count();
+                    let d_n = del_n - q_n;
+                    let freed: u64 = plan.iter().filter(|(_, r)| r.action != Action::KeepQuarantine).map(|(_, r)| r.size).sum();
                     ui.label(
                         RichText::new(format!(
-                            "{del_n} lower-ranked {} • {} reclaimed",
-                            if del_n == 1 { "copy" } else { "copies" },
-                            human_size(reclaim)
+                            "{q_n} to Quarantine • {d_n} to delete • {}",
+                            if freed > 0 { format!("{} freed", human_size(freed)) } else { "nothing deleted".into() }
                         ))
                         .size(14.0)
                         .color(TEXT),
@@ -1177,7 +1427,7 @@ impl App {
                     });
                     ui.add_space(4.0);
                     let hint = if can_del {
-                        "Ready — press the red button. You will see every file and type DELETE before anything is removed."
+                        "Ready — press the red button. You will see every file and confirm before anything is moved or deleted."
                     } else {
                         block_reason.as_str()
                     };
@@ -1214,6 +1464,9 @@ impl App {
                 self.log(Level::Warn, "Dry-Run mode switched off — Delete Duplicates is armed.");
             }
         });
+        if let Some(m) = pick_mode {
+            self.choose_dup_mode(m, false);
+        }
         if open_confirm {
             self.confirm_perm_open = true;
             self.confirm_perm_text.clear();
@@ -1330,7 +1583,7 @@ impl App {
     fn missing_view(&mut self, ui: &mut Ui) {
         section_title(ui, "Missing Files");
         ui.label(
-            RichText::new("Library entries whose file is not at the recorded path and was not found on any selected drive. Reconnect the drive and re-scan, or handle them in Sonarr/Radarr.")
+            RichText::new("Library entries whose file is not at the recorded path and was not found on any selected drive. Reconnect the drive and re-scan, or handle them in Sonarr, Radarr, Plex or Jellyfin.")
                 .color(TEXT_DIM),
         );
         ui.add_space(8.0);
@@ -1620,20 +1873,20 @@ impl App {
         section_title(ui, "Settings");
         ui.label(
             RichText::new(format!(
-                "Stored locally in {} — API keys are only ever sent to your own Sonarr/Radarr.",
+                "Stored locally in {} — API keys and tokens are only ever sent to your own Sonarr, Radarr, Plex and Jellyfin servers.",
                 Config::path().display()
             ))
             .size(12.0)
             .color(TEXT_DIM),
         );
         ui.add_space(8.0);
-        for s in [Service::Sonarr, Service::Radarr] {
+        for s in Service::ALL {
             let mut test = false;
             card(ui, |ui| {
                 ui.set_width(ui.available_width().min(820.0));
                 let field_w = (ui.available_width() - 120.0).clamp(150.0, 380.0);
                 ui.horizontal(|ui| {
-                    badge(ui, s.name(), service_color(s), s == Service::Radarr);
+                    badge(ui, s.name(), service_color(s), svc_dark(s));
                     match &self.conn[s as usize] {
                         Some(Ok(v)) => {
                             ui.label(RichText::new(format!("✔ {v}")).color(OK));
@@ -1645,27 +1898,17 @@ impl App {
                     }
                 });
                 let show = self.show_keys;
-                let (url, key, db) = match s {
-                    Service::Sonarr => (
-                        &mut self.cfg.sonarr_url,
-                        &mut self.cfg.sonarr_key,
-                        &mut self.cfg.sonarr_db,
-                    ),
-                    Service::Radarr => (
-                        &mut self.cfg.radarr_url,
-                        &mut self.cfg.radarr_key,
-                        &mut self.cfg.radarr_db,
-                    ),
-                };
+                let (url, key, db) = self.cfg.fields_mut(s);
                 egui::Grid::new(("svc", s as u8))
                     .num_columns(2)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("Base URL");
-                        let hint = if s == Service::Sonarr {
-                            "http://localhost:8989"
-                        } else {
-                            "http://localhost:7878"
+                        let hint = match s {
+                            Service::Sonarr => "http://localhost:8989",
+                            Service::Radarr => "http://localhost:7878",
+                            Service::Plex => "http://localhost:32400",
+                            Service::Jellyfin => "http://localhost:8096",
                         };
                         ui.add(
                             egui::TextEdit::singleline(url)
@@ -1673,13 +1916,17 @@ impl App {
                                 .hint_text(hint),
                         );
                         ui.end_row();
-                        ui.label("API key");
+                        ui.label(s.key_label());
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(key)
                                     .password(!show)
                                     .desired_width(field_w)
-                                    .hint_text("Settings > General > Security > API Key"),
+                                    .hint_text(match s {
+                                        Service::Plex => "X-Plex-Token (Plex Web > Get Info > View XML)",
+                                        Service::Jellyfin => "Dashboard > API Keys > +",
+                                        _ => "Settings > General > Security > API Key",
+                                    }),
                             );
                             test = ui.button("Test connection").clicked();
                         });
@@ -1693,7 +1940,7 @@ impl App {
                             if ui.button("Browse…").clicked() {
                                 Self::browse_file(
                                     db,
-                                    &format!("Locate {}.db", s.name().to_lowercase()),
+                                    &format!("Locate the {} database", s.name()),
                                 );
                             }
                         });
@@ -1946,7 +2193,7 @@ impl App {
         let m = egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
             ui.set_width(mw);
             ui.label(
-                RichText::new("Apply changes?")
+                RichText::new(if self.relink_only { "Relink libraries?" } else { "Apply changes?" })
                     .size(20.0)
                     .strong()
                     .color(WHITE),
@@ -2041,7 +2288,11 @@ impl App {
         }
         let plan = self.delete_plan();
         let kept = self.kept_rows();
-        let total: u64 = plan.iter().map(|(_, r)| r.size).sum();
+        let q_n = plan.iter().filter(|(_, r)| r.action == Action::KeepQuarantine).count();
+        let d_n = plan.len() - q_n;
+        let total: u64 = plan.iter().filter(|(_, r)| r.action != Action::KeepQuarantine).map(|(_, r)| r.size).sum();
+        let word = if d_n > 0 { "DELETE" } else { "MOVE" };
+        let lmode = self.cfg.rules.loser_action;
         let mode = self.cfg.delete_mode;
         let mut close = false;
         let mut go = false;
@@ -2049,18 +2300,19 @@ impl App {
         let list_h = (ctx.screen_rect().height() * 0.34).clamp(130.0, 260.0);
         let m = egui::Modal::new(egui::Id::new("confirm_delete")).show(ctx, |ui| {
             ui.set_width(mw);
-            ui.label(RichText::new("Delete duplicate files?").size(20.0).strong().color(WHITE));
+            ui.label(RichText::new(format!("{} — clean up duplicate files?", lmode.label())).size(20.0).strong().color(WHITE));
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Post-sync duplicate cleanup. Review every kept file and every deletion; nothing is removed until you confirm below.")
+                RichText::new(format!("{} Review every kept, moved and deleted file; nothing changes until you confirm below.", lmode.describe()))
                     .size(12.5)
                     .color(TEXT_DIM),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                summary_chip(ui, "FILES TO DELETE", plan.len().to_string(), MISSING);
+                summary_chip(ui, "TO QUARANTINE", q_n.to_string(), DUP);
+                summary_chip(ui, "TO DELETE", d_n.to_string(), MISSING);
                 summary_chip(ui, "FILES KEPT", kept.len().to_string(), OK);
-                summary_chip(ui, "SPACE TO RECLAIM", human_size(total), DUP);
+                summary_chip(ui, "SPACE FREED", human_size(total), DUP);
                 summary_chip(
                     ui,
                     "METHOD",
@@ -2099,19 +2351,21 @@ impl App {
                             ui.add_space(3.0);
                         }
                         ui.separator();
-                        ui.label(RichText::new(format!("FILES TO BE DELETED ({})", plan.len())).size(11.5).strong().color(MISSING));
+                        ui.label(RichText::new(format!("EXTRA COPIES ({} to Quarantine, {} to delete)", q_n, d_n)).size(11.5).strong().color(MISSING));
                         if plan.is_empty() {
-                            ui.label(RichText::new("No duplicate files are currently queued for deletion.").size(12.0).color(TEXT_DIM));
+                            ui.label(RichText::new("No duplicate files are currently queued.").size(12.0).color(TEXT_DIM));
                         }
                         for (_, r) in &plan {
+                            let q = r.action == Action::KeepQuarantine;
                             ui.label(
                                 RichText::new(format!(
-                                    "✖ {} {}  •  {}  •  {}{}",
+                                    "{} {} {}  •  {}  •  {}{}",
+                                    if q { "📦 Quarantine:" } else { "✖ Delete:" },
                                     r.title,
                                     r.detail,
                                     if r.quality.is_empty() { "Unknown" } else { &r.quality },
                                     human_size(r.size),
-                                    if r.keep_overridden { "" } else { "" }
+                                    if r.hash.is_some() && kept.iter().any(|k| k.group == r.group && k.hash == r.hash && k.size == r.size) { "  •  identical copy" } else { "" }
                                 ))
                                 .size(12.0)
                                 .color(WHITE),
@@ -2132,7 +2386,7 @@ impl App {
                 );
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label("Type DELETE to confirm:");
+                ui.label(format!("Type {word} to confirm:"));
                 ui.add(egui::TextEdit::singleline(&mut self.confirm_perm_text).desired_width(130.0));
                 if mode == DeleteMode::RecycleBin {
                     ui.label(RichText::new("Files will go to the Recycle Bin.").size(11.5).color(TEXT_DIM));
@@ -2141,8 +2395,8 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            let typed = self.confirm_perm_text.trim().eq_ignore_ascii_case("DELETE");
-            let ready = typed && !plan.is_empty() && (mode == DeleteMode::RecycleBin || self.confirm_perm_ok);
+            let typed = self.confirm_perm_text.trim().eq_ignore_ascii_case(word);
+            let ready = typed && !plan.is_empty() && (mode == DeleteMode::RecycleBin || d_n == 0 || self.confirm_perm_ok);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(90.0, 30.0))).clicked() {
                     close = true;
@@ -2153,7 +2407,7 @@ impl App {
                         34.0,
                         ready,
                         "LAUNCH",
-                        if ready { "PRESS TO DELETE" } else { "TYPE DELETE" },
+                        if ready { "PRESS TO LAUNCH" } else if d_n > 0 { "TYPE DELETE" } else { "TYPE MOVE" },
                     )
                     .on_hover_text(if ready {
                         "Delete the listed files now."
@@ -2165,7 +2419,7 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(format!("Delete {} files\nreclaim {}", plan.len(), human_size(total)))
+                        RichText::new(format!("{q_n} to Quarantine, {d_n} to delete\nfrees {}", human_size(total)))
                             .size(14.0)
                             .strong()
                             .color(if ready { MISSING } else { TEXT_DIM }),

@@ -5,12 +5,39 @@ use std::path::PathBuf;
 pub enum Service {
     Sonarr,
     Radarr,
+    Plex,
+    Jellyfin,
 }
 impl Service {
+    pub const ALL: [Service; 4] = [
+        Service::Sonarr,
+        Service::Radarr,
+        Service::Plex,
+        Service::Jellyfin,
+    ];
     pub fn name(&self) -> &'static str {
         match self {
             Service::Sonarr => "Sonarr",
             Service::Radarr => "Radarr",
+            Service::Plex => "Plex",
+            Service::Jellyfin => "Jellyfin",
+        }
+    }
+    pub fn idx(&self) -> usize {
+        *self as usize
+    }
+    pub fn from_idx(i: usize) -> Service {
+        Service::ALL[i.min(3)]
+    }
+    /// Sonarr / Radarr (v3 API) as opposed to the Plex / Jellyfin media servers.
+    pub fn is_arr(&self) -> bool {
+        matches!(self, Service::Sonarr | Service::Radarr)
+    }
+    /// What the API key is called in each app.
+    pub fn key_label(&self) -> &'static str {
+        match self {
+            Service::Plex => "Plex token",
+            _ => "API key",
         }
     }
 }
@@ -106,6 +133,11 @@ pub struct Row {
     /// True when the kept copy was chosen manually instead of by the ranking rules.
     #[serde(default)]
     pub keep_overridden: bool,
+    /// Plex / Jellyfin library this row belongs to.
+    #[serde(default)]
+    pub library: String,
+    #[serde(default)]
+    pub library_id: String,
 }
 
 impl Row {
@@ -136,6 +168,8 @@ impl Row {
             quality_rank: 0,
             keep: false,
             keep_overridden: false,
+            library: String::new(),
+            library_id: String::new(),
         }
     }
     /// The file on disk this row's file action applies to.
@@ -210,8 +244,68 @@ impl AuditEntry {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum LoserAction {
+    /// Consolidate: extra copies are moved to the Quarantine folder.
     Quarantine,
+    /// Extra copies are deleted.
     Delete,
+    /// Identical copies are deleted, other lower-ranked versions are quarantined.
+    Both,
+}
+impl LoserAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LoserAction::Quarantine => "Consolidate",
+            LoserAction::Delete => "Delete",
+            LoserAction::Both => "Consolidate + Delete",
+        }
+    }
+    pub fn describe(&self) -> &'static str {
+        match self {
+            LoserAction::Quarantine => "Keep the best copy, point every library at it and move the extra copies to the Quarantine folder. Nothing is deleted.",
+            LoserAction::Delete => "Keep the best copy, point every library at it and delete the extra copies (Recycle Bin by default).",
+            LoserAction::Both => "Keep the best copy. Delete exact copies (same size and fingerprint) and move other lower-quality versions to Quarantine.",
+        }
+    }
+    /// The action for one lower-ranked copy.
+    pub fn action_for(&self, identical: bool) -> Action {
+        match self {
+            LoserAction::Quarantine => Action::KeepQuarantine,
+            LoserAction::Delete => Action::KeepDelete,
+            LoserAction::Both => {
+                if identical {
+                    Action::KeepDelete
+                } else {
+                    Action::KeepQuarantine
+                }
+            }
+        }
+    }
+}
+
+/// Switch the clean-up choice for lower-ranked duplicate copies without touching the
+/// kept copy or manual overrides.
+pub fn apply_loser_mode(rows: &mut [Row], mode: LoserAction) {
+    use std::collections::HashMap;
+    let mut kept: HashMap<String, (Option<String>, u64)> = HashMap::new();
+    for r in rows.iter() {
+        if let (Some(g), true) = (&r.group, r.keep) {
+            kept.insert(g.clone(), (r.hash.clone(), r.size));
+        }
+    }
+    for r in rows.iter_mut() {
+        let Some(g) = &r.group else { continue };
+        if r.keep || r.applied || !r.on_disk || r.error.is_some() {
+            continue;
+        }
+        if !matches!(r.action, Action::KeepQuarantine | Action::KeepDelete) {
+            continue;
+        }
+        let identical = kept
+            .get(g)
+            .map(|(h, size)| h.is_some() && *h == r.hash && *size == r.size)
+            .unwrap_or(false);
+        r.action = mode.action_for(identical);
+    }
 }
 
 /// How deleted duplicate files are removed from disk.
@@ -268,12 +362,20 @@ pub struct Config {
     pub radarr_url: String,
     pub radarr_key: String,
     pub radarr_db: String,
+    pub plex_url: String,
+    pub plex_token: String,
+    pub plex_db: String,
+    pub jellyfin_url: String,
+    pub jellyfin_key: String,
+    pub jellyfin_db: String,
     pub drives: Vec<String>,
     pub quarantine_dir: String,
     pub backup_dir: String,
     pub backup_fresh_minutes: i64,
     pub use_sonarr: bool,
     pub use_radarr: bool,
+    pub use_plex: bool,
+    pub use_jellyfin: bool,
     /// Deleted duplicates go to the Windows Recycle Bin by default.
     pub delete_mode: DeleteMode,
     /// UI scale factor (0.75 - 1.50).
@@ -297,12 +399,25 @@ impl Default for Config {
             radarr_url: "http://localhost:7878".into(),
             radarr_key: String::new(),
             radarr_db: r"C:\ProgramData\Radarr\radarr.db".into(),
+            plex_url: "http://localhost:32400".into(),
+            plex_token: String::new(),
+            plex_db: std::env::var("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(r"C:\Users\Default\AppData\Local"))
+                .join(r"Plex Media Server\Plug-in Support\Databases\com.plexapp.plugins.library.db")
+                .to_string_lossy()
+                .into(),
+            jellyfin_url: "http://localhost:8096".into(),
+            jellyfin_key: String::new(),
+            jellyfin_db: r"C:\ProgramData\Jellyfin\Server\data\library.db".into(),
             drives: vec![],
             quarantine_dir: base.join("Quarantine").to_string_lossy().into(),
             backup_dir: base.join("Backups").to_string_lossy().into(),
             backup_fresh_minutes: 120,
             use_sonarr: true,
             use_radarr: true,
+            use_plex: false,
+            use_jellyfin: false,
             delete_mode: DeleteMode::RecycleBin,
             ui_scale: 1.0,
             rules: Rules::default(),
@@ -408,18 +523,48 @@ impl Config {
         match s {
             Service::Sonarr => &self.sonarr_url,
             Service::Radarr => &self.radarr_url,
+            Service::Plex => &self.plex_url,
+            Service::Jellyfin => &self.jellyfin_url,
         }
     }
     pub fn key(&self, s: Service) -> &str {
         match s {
             Service::Sonarr => &self.sonarr_key,
             Service::Radarr => &self.radarr_key,
+            Service::Plex => &self.plex_token,
+            Service::Jellyfin => &self.jellyfin_key,
         }
     }
     pub fn db(&self, s: Service) -> &str {
         match s {
             Service::Sonarr => &self.sonarr_db,
             Service::Radarr => &self.radarr_db,
+            Service::Plex => &self.plex_db,
+            Service::Jellyfin => &self.jellyfin_db,
+        }
+    }
+    pub fn uses(&self, s: Service) -> bool {
+        match s {
+            Service::Sonarr => self.use_sonarr,
+            Service::Radarr => self.use_radarr,
+            Service::Plex => self.use_plex,
+            Service::Jellyfin => self.use_jellyfin,
+        }
+    }
+    pub fn use_mut(&mut self, s: Service) -> &mut bool {
+        match s {
+            Service::Sonarr => &mut self.use_sonarr,
+            Service::Radarr => &mut self.use_radarr,
+            Service::Plex => &mut self.use_plex,
+            Service::Jellyfin => &mut self.use_jellyfin,
+        }
+    }
+    pub fn fields_mut(&mut self, s: Service) -> (&mut String, &mut String, &mut String) {
+        match s {
+            Service::Sonarr => (&mut self.sonarr_url, &mut self.sonarr_key, &mut self.sonarr_db),
+            Service::Radarr => (&mut self.radarr_url, &mut self.radarr_key, &mut self.radarr_db),
+            Service::Plex => (&mut self.plex_url, &mut self.plex_token, &mut self.plex_db),
+            Service::Jellyfin => (&mut self.jellyfin_url, &mut self.jellyfin_key, &mut self.jellyfin_db),
         }
     }
     pub fn configured(&self, s: Service) -> bool {
@@ -478,6 +623,12 @@ pub struct LibCounts {
     pub movie_files: usize,
     pub sonarr_roots: Vec<String>,
     pub radarr_roots: Vec<String>,
+    /// Media items (movies + episodes) seen in Plex / Jellyfin.
+    pub plex_items: usize,
+    pub jellyfin_items: usize,
+    /// "Library name — folder" for each Plex / Jellyfin library folder.
+    pub plex_libs: Vec<String>,
+    pub jellyfin_libs: Vec<String>,
 }
 
 pub struct ScanOutput {
@@ -495,6 +646,7 @@ pub enum Msg {
     ApplyRow(usize, Result<String, String>),
     DeleteDone {
         deleted: usize,
+        quarantined: usize,
         kept: usize,
         errors: usize,
         reclaimed: u64,
@@ -638,6 +790,7 @@ pub fn consolidate(rows: &mut [Row], rules: &Rules) {
             .unwrap();
         let win_score = rows[win].score;
         let win_hash = rows[win].hash.clone();
+        let win_size = rows[win].size;
         for &i in &idx {
             let r = &mut rows[i];
             r.keep_overridden = false;
@@ -668,11 +821,8 @@ pub fn consolidate(rows: &mut [Row], rules: &Rules) {
                 }
             } else {
                 r.keep = false;
-                r.action = match rules.loser_action {
-                    LoserAction::Quarantine => Action::KeepQuarantine,
-                    LoserAction::Delete => Action::KeepDelete,
-                };
-                let same = r.hash.is_some() && r.hash == win_hash;
+                let same = r.hash.is_some() && r.hash == win_hash && r.size == win_size;
+                r.action = rules.loser_action.action_for(same);
                 r.note = format!(
                     "Lower rank (score {} vs {}){}",
                     r.score,
@@ -732,13 +882,14 @@ pub fn override_keep(rows: &mut [Row], chosen: usize, rules: &Rules) -> bool {
             r.selected = false;
         } else {
             r.keep = false;
-            r.action = match rules.loser_action {
-                LoserAction::Quarantine => Action::KeepQuarantine,
-                LoserAction::Delete => Action::KeepDelete,
-            };
+            r.action = rules.loser_action.action_for(false);
             r.selected = true;
             r.note = "Not kept after manual override — queued for duplicate cleanup".into();
         }
+    }
+    // "Both" deletes copies identical to the newly kept one.
+    if rules.loser_action == LoserAction::Both {
+        apply_loser_mode(rows, LoserAction::Both);
     }
     true
 }
@@ -899,5 +1050,41 @@ mod tests {
         assert!(rows[0].selected);
         assert_eq!(rows[1].action, Action::Relink);
         assert!(!override_keep(&mut rows, 1, &rules), "already kept");
+    }
+}
+
+#[cfg(test)]
+mod dup_mode_tests {
+    use super::*;
+    fn copy(path: &str, size: u64, res: i32, hash: &str) -> Row {
+        let mut r = Row::new(Service::Radarr, "Paper Lanterns", "(2021)");
+        r.current_path = path.into();
+        r.found_path = Some(path.into());
+        r.status = Status::Duplicate;
+        r.on_disk = true;
+        r.size = size;
+        r.res = res;
+        r.hash = Some(hash.into());
+        r.group = Some("M-9".into());
+        r
+    }
+    #[test]
+    fn consolidate_delete_and_both_choose_the_right_action() {
+        let mut rows = vec![
+            copy(r"E:\Movies\a.2160p.mkv", 48_000_000_000, 2160, "aa"),
+            copy(r"F:\Movies\a.2160p.mkv", 48_000_000_000, 2160, "aa"),
+            copy(r"D:\Downloads\a.1080p.mkv", 4_000_000_000, 1080, "bb"),
+        ];
+        consolidate(&mut rows, &Rules::default());
+        let losers: Vec<Action> = rows.iter().filter(|r| !r.keep).map(|r| r.action).collect();
+        assert!(losers.iter().all(|a| *a == Action::KeepQuarantine));
+        apply_loser_mode(&mut rows, LoserAction::Delete);
+        assert!(rows.iter().filter(|r| !r.keep).all(|r| r.action == Action::KeepDelete));
+        apply_loser_mode(&mut rows, LoserAction::Both);
+        let ident = rows.iter().find(|r| !r.keep && r.res == 2160).unwrap();
+        let lower = rows.iter().find(|r| r.res == 1080).unwrap();
+        assert_eq!(ident.action, Action::KeepDelete);
+        assert_eq!(lower.action, Action::KeepQuarantine);
+        assert_eq!(rows.iter().filter(|r| r.keep).count(), 1);
     }
 }

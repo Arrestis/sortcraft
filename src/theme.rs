@@ -12,6 +12,8 @@ pub const WHITE: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf2);
 
 pub const SONARR: Color32 = Color32::from_rgb(0x63, 0x76, 0xff);
 pub const RADARR: Color32 = Color32::from_rgb(0xff, 0xc2, 0x30);
+pub const PLEX: Color32 = Color32::from_rgb(0xf0, 0x7b, 0x2c);
+pub const JELLYFIN: Color32 = Color32::from_rgb(0xb0, 0x6a, 0xe0);
 pub const NAV_ACTIVE: Color32 = Color32::from_rgb(0x3e, 0x9b, 0xef);
 
 pub const OK: Color32 = Color32::from_rgb(0x27, 0xc2, 0x4c);

@@ -52,7 +52,7 @@ pub struct App {
     tx: Tx,
     backups: Vec<BackupRecord>,
     scan_done_at: Option<chrono::DateTime<chrono::Local>>,
-    scan_for: (bool, bool),
+    scan_for: [bool; 4],
     after: After,
     sync_completed_at: Option<chrono::DateTime<chrono::Local>>,
     sync_requested: bool,
@@ -69,13 +69,15 @@ pub struct App {
     last_delete_summary: Option<String>,
     settings_open: bool,
     show_keys: bool,
-    conn: [Option<Result<String, String>>; 2],
+    conn: [Option<Result<String, String>>; 4],
     demo: bool,
     new_drive: String,
     shot: Option<PathBuf>,
     frame: u32,
     shot_sent: bool,
     splash_on: bool,
+    /// Apply only relinks (the "Relink libraries" option) instead of every selected change.
+    relink_only: bool,
     drive_space: Vec<crate::storage::DriveSpace>,
     splash_t0: Option<f64>,
 }
@@ -102,7 +104,13 @@ fn service_color(s: Service) -> Color32 {
     match s {
         Service::Sonarr => SONARR,
         Service::Radarr => RADARR,
+        Service::Plex => PLEX,
+        Service::Jellyfin => JELLYFIN,
     }
+}
+/// Service badges with a light fill use dark text.
+fn svc_dark(s: Service) -> bool {
+    matches!(s, Service::Radarr | Service::Plex)
 }
 fn action_color(a: Action) -> Color32 {
     match a {
@@ -166,7 +174,8 @@ fn toggle_switch(ui: &mut Ui, on: &mut bool, color: Color32) -> egui::Response {
 
 /// Pill toggle for choosing target services in the top bar.
 fn service_toggle(ui: &mut Ui, label: &str, color: Color32, on: &mut bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(104.0, 32.0), Sense::click());
+    let w = (ui.fonts(|f| f.layout_no_wrap(label.into(), FontId::proportional(14.5), TEXT).size().x) + 44.0).max(84.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
     }
@@ -323,7 +332,7 @@ impl App {
             },
             backups: vec![],
             scan_done_at: None,
-            scan_for: (false, false),
+            scan_for: [false; 4],
             after: After::Nothing,
             sync_completed_at: None,
             sync_requested: false,
@@ -340,7 +349,7 @@ impl App {
             last_delete_summary: None,
             settings_open: false,
             show_keys: false,
-            conn: [None, None],
+            conn: [None, None, None, None],
             demo: false,
             new_drive: String::new(),
             shot: shot.clone(),
@@ -349,6 +358,7 @@ impl App {
             splash_on: shot.is_none() || std::env::args().any(|a| a == "--splash"),
             splash_t0: None,
             drive_space: crate::storage::fixed_drives(),
+            relink_only: false,
         };
         if shot.is_none() {
             app.audit = ops::load_audit(&app.cfg);
@@ -385,6 +395,14 @@ impl App {
         }
         if shot.is_some() {
             app.load_demo();
+            if let Some(m) = args.iter().position(|a| a == "--dup-mode").and_then(|p| args.get(p + 1)) {
+                let mode = match m.as_str() {
+                    "delete" => LoserAction::Delete,
+                    "both" => LoserAction::Both,
+                    _ => LoserAction::Quarantine,
+                };
+                app.choose_dup_mode(mode, false);
+            }
             if args.iter().any(|a| a == "--armed") {
                 app.dry_run = false;
             }
@@ -415,12 +433,14 @@ impl App {
 
     fn load_demo(&mut self) {
         self.demo = true;
+        self.cfg.use_plex = true;
+        self.cfg.use_jellyfin = true;
         self.rows = demo::rows();
         consolidate(&mut self.rows, &self.cfg.rules);
         self.drives_info = demo::drives();
         self.counts = demo::counts();
         self.scan_done_at = Some(chrono::Local::now());
-        self.scan_for = (true, true);
+        self.scan_for = [true; 4];
         self.sync_completed_at = Some(chrono::Local::now());
         self.sync_requested = false;
         self.last_reclaimed = 0;
@@ -456,13 +476,35 @@ impl App {
                 error: None,
             },
         ];
-        let lines: [(Level, &str); 16] = [
-            (Level::Info, "Sample data loaded — nothing on disk or in Sonarr/Radarr will be touched."),
+        for (s, size, sha) in [
+            (Service::Plex, 212_860_928u64, "c41d8e02a97b3f15"),
+            (Service::Jellyfin, 96_468_992, "7e20b9d1f4c6a083"),
+        ] {
+            self.backups.push(BackupRecord {
+                service: s,
+                time: now,
+                path: format!(
+                    "{}\\{}_{}.db",
+                    self.cfg.backup_dir,
+                    s.name().to_lowercase(),
+                    now.format("%Y%m%d_%H%M%S")
+                ),
+                size,
+                sha256: sha.into(),
+                verified: true,
+                method: "File copy (sample data)".into(),
+                error: None,
+            });
+        }
+        let lines: [(Level, &str); 18] = [
+            (Level::Info, "Sample data loaded — nothing on disk or in Sonarr, Radarr, Plex or Jellyfin will be touched."),
             (Level::Ok, "Sonarr backup verified: sonarr_backup.db (48.2 MB, sha256 3f9a1c0e…)"),
             (Level::Ok, "Radarr backup verified: radarr_backup.db (31.5 MB, sha256 9b71e442…)"),
             (Level::Api, "Sonarr GET /api/v3/series -> 200 (214 items)"),
             (Level::Api, "Sonarr GET /api/v3/rootfolder -> 200 (2 items)"),
             (Level::Api, "Radarr GET /api/v3/movie -> 200 (1286 items)"),
+            (Level::Api, "Plex GET /library/sections -> OK (2 video libraries, 10498 files)"),
+            (Level::Api, "Jellyfin GET /Library/VirtualFolders -> OK (2 libraries, 10377 files)"),
             (Level::Scan, "Scanning D:\\ for video files… 1284 found"),
             (Level::Scan, "Scanning E:\\ for video files… 2310 found"),
             (Level::Warn, "Read error on F:\\$Extend: access denied (3 folders skipped)"),
@@ -503,14 +545,7 @@ impl App {
     }
 
     fn services(&self) -> Vec<Service> {
-        let mut v = vec![];
-        if self.cfg.use_sonarr {
-            v.push(Service::Sonarr);
-        }
-        if self.cfg.use_radarr {
-            v.push(Service::Radarr);
-        }
-        v
+        Service::ALL.into_iter().filter(|s| self.cfg.uses(*s)).collect()
     }
 
     // ---------- safety gates
@@ -528,14 +563,12 @@ impl App {
     }
     fn gate_scan(&self) -> bool {
         self.scan_done_at.is_some()
-            && (!self.cfg.use_sonarr || self.scan_for.0)
-            && (!self.cfg.use_radarr || self.scan_for.1)
+            && Service::ALL
+                .iter()
+                .all(|s| !self.cfg.uses(*s) || self.scan_for[s.idx()])
     }
     fn in_services(&self, r: &Row) -> bool {
-        match r.service {
-            Service::Sonarr => self.cfg.use_sonarr,
-            Service::Radarr => self.cfg.use_radarr,
-        }
+        self.cfg.uses(r.service)
     }
     fn plan(&self) -> Vec<(usize, Row)> {
         self.rows
@@ -544,6 +577,7 @@ impl App {
             .filter(|(_, r)| {
                 r.selected
                     && r.action.is_change()
+                    && (!self.relink_only || r.action == Action::Relink)
                     && !r.applied
                     && r.error.is_none()
                     && self.in_services(r)
@@ -675,7 +709,7 @@ impl App {
         if self.services().is_empty() {
             self.banners.push((
                 Level::Warn,
-                "Select Sonarr, Radarr or both at the top first.".into(),
+                "Select at least one of Sonarr, Radarr, Plex or Jellyfin at the top first.".into(),
             ));
             return;
         }
@@ -689,7 +723,7 @@ impl App {
             self.rows = demo::rows();
             consolidate(&mut self.rows, &self.cfg.rules);
             self.scan_done_at = Some(chrono::Local::now());
-            self.scan_for = (self.cfg.use_sonarr, self.cfg.use_radarr);
+            self.scan_for = Service::ALL.map(|s| self.cfg.uses(s));
             if after == After::Sync {
                 // Sample data already has a verified sync state; a fresh sync request
                 // still walks the plan when relinks remain.
@@ -701,7 +735,7 @@ impl App {
         }
         self.busy = Some("Dry-Run Scan".into());
         self.progress = 0.0;
-        self.scan_for = (self.cfg.use_sonarr, self.cfg.use_radarr);
+        self.scan_for = Service::ALL.map(|s| self.cfg.uses(s));
         let names = self
             .services()
             .iter()
@@ -714,9 +748,9 @@ impl App {
         );
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
-        let (us, ur) = self.scan_for;
+        let sel = self.scan_for;
         std::thread::spawn(move || {
-            let r = scan::run(cfg, us, ur, tx.clone());
+            let r = scan::run(cfg, sel, tx.clone());
             tx.send(Msg::ScanDone(r));
         });
     }
@@ -774,7 +808,7 @@ impl App {
         if s.is_empty() {
             self.banners.push((
                 Level::Warn,
-                "Select Sonarr, Radarr or both at the top first.".into(),
+                "Select at least one of Sonarr, Radarr, Plex or Jellyfin at the top first.".into(),
             ));
             return;
         }
@@ -801,6 +835,73 @@ impl App {
         std::thread::spawn(move || ops::apply(cfg, plan, demo, tx));
     }
 
+    /// "Relink libraries": scan if needed, then show the relinks and ask before applying.
+    fn relink_action(&mut self) {
+        self.sync_requested = true;
+        if !self.gate_scan() {
+            self.start_scan(After::Sync);
+            return;
+        }
+        let pending = self.pending_relinks();
+        if pending > 0 && self.busy.is_none() && self.gate_backup() && !self.dry_run {
+            self.relink_only = true;
+            self.confirm_open = true;
+            self.confirm_text.clear();
+            self.confirm_delete_ok = false;
+            return;
+        }
+        self.after = After::Sync;
+        self.finish_after();
+        if pending > 0 {
+            let mut need = vec![];
+            if !self.gate_backup() {
+                need.push("Backup DBs");
+            }
+            if self.dry_run {
+                need.push("switch Dry-Run off");
+            }
+            self.banners.push((
+                Level::Info,
+                format!("{pending} relinks are ready. To apply them: {}, then press Relink Libraries again.", need.join(", ")),
+            ));
+        }
+    }
+
+    fn pending_relinks(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| {
+                self.in_services(r)
+                    && r.action == Action::Relink
+                    && r.group.is_none()
+                    && r.selected
+                    && !r.applied
+                    && r.error.is_none()
+            })
+            .count()
+    }
+
+    /// Choose Consolidate / Delete / Both for extra duplicate copies.
+    fn choose_dup_mode(&mut self, mode: LoserAction, go: bool) {
+        let changed = self.cfg.rules.loser_action != mode;
+        self.cfg.rules.loser_action = mode;
+        apply_loser_mode(&mut self.rows, mode);
+        if changed {
+            self.log(Level::Info, format!("Duplicate choice: {} — {}", mode.label(), mode.describe()));
+        }
+        if !go {
+            return;
+        }
+        self.view = View::Duplicates;
+        if !self.gate_scan() {
+            self.start_scan(After::Consolidate);
+        } else if self.can_delete_duplicates() {
+            self.confirm_perm_open = true;
+            self.confirm_perm_text.clear();
+            self.confirm_perm_ok = false;
+        }
+    }
+
     fn start_delete_duplicates(&mut self) {
         if !self.can_delete_duplicates() {
             self.log(
@@ -819,8 +920,10 @@ impl App {
         self.log(
             Level::Warn,
             format!(
-                "Post-sync duplicate cleanup started: deleting {} files via {}, keeping {} files…",
-                delete_plan.len(),
+                "Duplicate clean-up started ({}): {} to Quarantine, {} to delete via {}, keeping {} files…",
+                self.cfg.rules.loser_action.label(),
+                delete_plan.iter().filter(|(_, r)| r.action == Action::KeepQuarantine).count(),
+                delete_plan.iter().filter(|(_, r)| r.action != Action::KeepQuarantine).count(),
                 self.cfg.delete_mode.label(),
                 kept.len()
             ),
@@ -837,8 +940,11 @@ impl App {
             format!("Testing {} connection at {}", s.name(), cfg.url(s)),
         );
         std::thread::spawn(move || {
-            let c = crate::arr::Client::new(s, cfg.url(s), cfg.key(s));
-            let r = c.status(&tx);
+            let r = if s.is_arr() {
+                crate::arr::Client::new(s, cfg.url(s), cfg.key(s)).status(&tx)
+            } else {
+                crate::media::MediaClient::new(s, cfg.url(s), cfg.key(s)).status(&tx)
+            };
             tx.send(Msg::Conn(s, r));
         });
     }
@@ -944,6 +1050,7 @@ impl App {
                 }
                 Msg::DeleteDone {
                     deleted,
+                    quarantined,
                     kept,
                     errors,
                     reclaimed,
@@ -954,10 +1061,15 @@ impl App {
                     self.confirm_perm_ok = false;
                     let mode = self.cfg.delete_mode.label();
                     let summary = format!(
-                        "{deleted} files deleted via {mode}, {kept} kept, {} reclaimed{}",
+                        "{}{deleted} files deleted via {mode}, {kept} kept, {} reclaimed{}",
+                        if quarantined > 0 {
+                            format!("{quarantined} moved to Quarantine, ")
+                        } else {
+                            String::new()
+                        },
                         human_size(reclaimed),
                         if errors > 0 {
-                            format!(", {errors} could not be deleted")
+                            format!(", {errors} could not be processed")
                         } else {
                             String::new()
                         }
@@ -999,6 +1111,7 @@ impl App {
                 }
                 Msg::ApplyDone => {
                     self.busy = None;
+                    self.relink_only = false;
                     self.dry_run = true;
                     let ok = self.rows.iter().filter(|r| r.applied).count();
                     let err = self.rows.iter().filter(|r| r.error.is_some()).count();
@@ -1092,7 +1205,7 @@ impl App {
             )
             .show_separator_line(false)
             .show(ctx, |ui| {
-                if ui.available_width() >= 1080.0 {
+                if ui.available_width() >= 1300.0 {
                     self.top_bar_wide(ui);
                 } else {
                     self.top_bar_compact(ui);
@@ -1154,7 +1267,10 @@ impl App {
     }
 
     fn service_statuses(&self, ui: &mut Ui) {
-        for s in [Service::Radarr, Service::Sonarr] {
+        for s in Service::ALL.into_iter().rev() {
+            if !self.cfg.uses(s) && !s.is_arr() {
+                continue;
+            }
             let (col, tip) = match &self.conn[s as usize] {
                 Some(Ok(v)) => (OK, format!("{} connected — {v}", s.name())),
                 Some(Err(e)) => (MISSING, format!("{} unreachable — {e}", s.name())),
@@ -1182,8 +1298,8 @@ impl App {
     }
 
     fn top_bar_wide(&mut self, ui: &mut Ui) {
-        let show_sub = ui.available_width() >= 1160.0;
-        let show_targets_label = ui.available_width() >= 1280.0;
+        let show_sub = ui.available_width() >= 1560.0;
+        let show_targets_label = ui.available_width() >= 1700.0;
         let w = ui.available_width();
         ui.allocate_ui_with_layout(
             egui::vec2(w, 44.0),
@@ -1201,20 +1317,21 @@ impl App {
                     ui.label(RichText::new("SortCraft").size(17.0).strong().color(WHITE));
                     if show_sub {
                         ui.label(
-                            RichText::new("Sonarr & Radarr library repair")
+                            RichText::new("Sonarr • Radarr • Plex • Jellyfin repair")
                                 .size(11.0)
                                 .color(TEXT_DIM),
                         );
                     }
                 });
-                ui.add_space(20.0);
-                self.search_box(ui, 224.0);
                 ui.add_space(16.0);
+                self.search_box(ui, 190.0);
+                ui.add_space(12.0);
                 if show_targets_label {
                     ui.label(RichText::new("Target services").size(12.0).color(TEXT_DIM));
                 }
-                service_toggle(ui, "Sonarr", SONARR, &mut self.cfg.use_sonarr);
-                service_toggle(ui, "Radarr", RADARR, &mut self.cfg.use_radarr);
+                for s in Service::ALL {
+                    service_toggle(ui, s.name(), service_color(s), self.cfg.use_mut(s));
+                }
                 let rem = ui.available_width();
                 ui.allocate_ui_with_layout(
                     egui::vec2(rem.max(0.0), 42.0),
@@ -1273,8 +1390,9 @@ impl App {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(RichText::new("Targets").size(12.0).color(TEXT_DIM));
-                    service_toggle(ui, "Sonarr", SONARR, &mut self.cfg.use_sonarr);
-                    service_toggle(ui, "Radarr", RADARR, &mut self.cfg.use_radarr);
+                    for s in Service::ALL {
+                        service_toggle(ui, s.name(), service_color(s), self.cfg.use_mut(s));
+                    }
                     ui.add_space(6.0);
                     let rem = ui.available_width();
                     ui.allocate_ui_with_layout(
@@ -1549,64 +1667,54 @@ impl App {
             "Backup DBs",
             idle,
             OK,
-            "Verify and create timestamped copies of sonarr.db and radarr.db",
+            "Verify and create timestamped copies of the selected databases (Sonarr, Radarr, Plex, Jellyfin)",
         ) {
             self.start_backup();
         }
         if tool_button(
             ui,
             "🔍",
-            "Dry-Run Scan",
+            "Scan Drives",
             idle,
             NAV_ACTIVE,
-            "Scan Sonarr/Radarr and the selected drives without changing anything",
+            "Dry-Run: read Sonarr, Radarr, Plex and Jellyfin (whichever are selected) and scan the selected drives. Nothing is changed.",
         ) {
             self.start_scan(After::Nothing);
         }
         if tool_button(
             ui,
             "🔄",
-            "Sync Libraries to Disk",
+            "Relink Libraries",
             idle,
-            NAV_ACTIVE,
-            "Match library entries to files on disk. Apply the relinks to complete the sync before deleting duplicates",
+            RELINK,
+            "Point Sonarr, Radarr, Plex and Jellyfin at the files where they are now. Shows the changes and asks before applying.",
         ) {
-            self.sync_requested = true;
-            if self.gate_scan() {
-                self.after = After::Sync;
-                self.finish_after();
-            } else {
-                self.start_scan(After::Sync);
-            }
+            self.relink_action();
         }
-        if tool_button(
-            ui,
-            "📑",
-            "Consolidate Duplicates",
-            idle,
-            DUP,
-            "Re-rank duplicate groups with the current retention rules",
-        ) {
-            if self.gate_scan() {
-                self.after = After::Consolidate;
-                self.finish_after();
-            } else {
-                self.start_scan(After::Consolidate);
+        let mode = self.cfg.rules.loser_action;
+        for (m, icon, label, col) in [
+            (LoserAction::Quarantine, "📦", "Consolidate Duplicates", DUP),
+            (LoserAction::Delete, "🗑", "Delete Duplicates", MISSING),
+            (LoserAction::Both, "♻", "Consolidate + Delete", MISSING),
+        ] {
+            let tip = format!(
+                "{}{}",
+                m.describe(),
+                if mode == m { "  (current choice)" } else { "" }
+            );
+            if tool_button(ui, icon, label, idle, col, &tip) {
+                self.choose_dup_mode(m, true);
             }
-        }
-        let can_del = self.can_delete_duplicates();
-        let del_tip = self.delete_block_reason();
-        if tool_button(
-            ui,
-            "🗑",
-            "Delete Duplicates",
-            can_del,
-            MISSING,
-            &format!("{del_tip} Post-sync cleanup previews exact files and reclaimed space, then asks for confirmation."),
-        ) {
-            self.confirm_perm_open = true;
-            self.confirm_perm_text.clear();
-            self.confirm_perm_ok = false;
+            if mode == m {
+                // underline the current duplicate choice
+                let r = ui.min_rect();
+                let last = ui.cursor().min.x;
+                ui.painter().hline(
+                    (last - 2.0 - ui.fonts(|f| f.layout_no_wrap(label.into(), FontId::proportional(12.0), TEXT).size().x) - 14.0)..=(last - 6.0),
+                    r.bottom() - 2.0,
+                    Stroke::new(2.0_f32, col),
+                );
+            }
         }
         if tool_button(ui, "📤", "Export Audit Log", true, NAV_ACTIVE, "Export every backup, relink, override, deletion, rescan and reclaimed-space total as JSON or CSV") {
             self.export_audit();
@@ -1641,6 +1749,7 @@ impl App {
                 });
             }
             if can && resp.clicked() {
+                self.relink_only = false;
                 self.confirm_open = true;
                 self.confirm_text.clear();
                 self.confirm_delete_ok = false;
@@ -1731,6 +1840,20 @@ impl eframe::App for App {
         self.central(ctx);
         self.modals(ctx);
         self.splash(ctx);
+    }
+
+    /// Screenshot runs ignore the real mouse so hovers and tooltips never end up in the picture.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.shot.is_some() {
+            raw.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                )
+            });
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

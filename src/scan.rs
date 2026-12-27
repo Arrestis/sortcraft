@@ -504,7 +504,8 @@ fn missing_note(path: &str) -> String {
     }
 }
 
-pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, String> {
+pub fn run(cfg: Config, sel: [bool; 4], tx: Tx) -> Result<ScanOutput, String> {
+    let (use_s, use_r) = (sel[0], sel[1]);
     let mut banners: Vec<(Level, String)> = vec![];
     let mut counts = LibCounts::default();
     let mut series: Vec<LSeries> = vec![];
@@ -700,7 +701,64 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         }
     }
 
-    if !s_ok && !r_ok {
+    // ---- 1c. Plex / Jellyfin
+    let mut media: Vec<(Service, Vec<crate::media::Library>, Vec<crate::media::MediaItem>)> = vec![];
+    for (svc, on) in [(Service::Plex, sel[2]), (Service::Jellyfin, sel[3])] {
+        if !on {
+            continue;
+        }
+        tx.send(Msg::Progress(0.28, format!("Fetching {} libraries…", svc.name())));
+        if !cfg.configured(svc) {
+            banners.push((
+                Level::Warn,
+                format!("{} is selected but has no URL / {} — open Settings.", svc.name(), svc.key_label()),
+            ));
+            continue;
+        }
+        let c = crate::media::MediaClient::new(svc, cfg.url(svc), cfg.key(svc));
+        match c.libraries(&tx) {
+            Err(e) => banners.push((Level::Error, format!("{} unreachable: {e}", svc.name()))),
+            Ok(libs) => {
+                let mut items = vec![];
+                for l in &libs {
+                    tx.send(Msg::Progress(0.3, format!("{}: {}", svc.name(), l.name)));
+                    match c.items(l, &tx) {
+                        Ok(v) => items.extend(v),
+                        Err(e) => banners.push((
+                            Level::Error,
+                            format!("{} library '{}' could not be read: {e}", svc.name(), l.name),
+                        )),
+                    }
+                    for loc in &l.locations {
+                        if !Path::new(loc).exists() {
+                            banners.push((
+                                Level::Warn,
+                                format!("{} library '{}' folder {loc} is offline or moved.", svc.name(), l.name),
+                            ));
+                        }
+                    }
+                }
+                let names: Vec<String> = libs
+                    .iter()
+                    .flat_map(|l| l.locations.iter().map(move |loc| format!("{} — {loc}", l.name)))
+                    .collect();
+                if svc == Service::Plex {
+                    counts.plex_items = items.len();
+                    counts.plex_libs = names;
+                } else {
+                    counts.jellyfin_items = items.len();
+                    counts.jellyfin_libs = names;
+                }
+                tx.log(
+                    Level::Ok,
+                    format!("{}: {} libraries, {} media files", svc.name(), libs.len(), items.len()),
+                );
+                media.push((svc, libs, items));
+            }
+        }
+    }
+
+    if !s_ok && !r_ok && media.is_empty() {
         if banners.is_empty() {
             return Err("No service selected.".into());
         }
@@ -1000,6 +1058,31 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         }
     }
 
+    // ---- media servers: match each file by name on the scanned drives
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, f) in disk.iter().enumerate() {
+        if let Some(n) = Path::new(&f.path).file_name() {
+            by_name.entry(n.to_string_lossy().to_lowercase()).or_default().push(i);
+        }
+    }
+    let arr_paths: HashSet<String> = rows
+        .iter()
+        .flat_map(|r| [pkey(&r.current_path), pkey(r.target_file())])
+        .collect();
+    for (svc, libs, items) in &media {
+        let mut mrows = media_rows(*svc, libs, items, &disk, &by_name);
+        // Copies Sonarr/Radarr already track are cleaned up through those rows.
+        mrows.retain(|r| r.group.is_none() || !arr_paths.contains(&pkey(r.target_file())));
+        let mut gcount: HashMap<String, usize> = HashMap::new();
+        for r in &mrows {
+            if let Some(g) = &r.group {
+                *gcount.entry(g.clone()).or_default() += 1;
+            }
+        }
+        mrows.retain(|r| r.group.as_ref().map(|g| gcount[g] > 1).unwrap_or(true));
+        rows.extend(mrows);
+    }
+
     finalize(&mut rows, &interrupted);
     consolidate(&mut rows, &cfg.rules);
     tx.send(Msg::Progress(1.0, "Scan complete".into()));
@@ -1009,6 +1092,119 @@ pub fn run(cfg: Config, use_s: bool, use_r: bool, tx: Tx) -> Result<ScanOutput, 
         counts,
         banners,
     })
+}
+
+/// Rows for one media server: relinks for files that moved, duplicates for files that
+/// exist more than once, and missing files. Files that are fine are only counted.
+fn media_rows(
+    svc: Service,
+    libs: &[crate::media::Library],
+    items: &[crate::media::MediaItem],
+    disk: &[DiskFile],
+    by_name: &HashMap<String, Vec<usize>>,
+) -> Vec<Row> {
+    use crate::media::{location_of, new_location};
+    let mut rows = vec![];
+    let lib_by_id: HashMap<&str, &crate::media::Library> = libs.iter().map(|l| (l.id.as_str(), l)).collect();
+    // votes: (library id, old folder) -> new folder -> count
+    let mut votes: HashMap<(String, String), HashMap<String, usize>> = HashMap::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    for it in items {
+        if !seen_paths.insert(pkey(&it.path)) {
+            continue;
+        }
+        let Some(lib) = lib_by_id.get(it.library_id.as_str()) else { continue };
+        let loc = location_of(&it.path, &lib.locations).cloned().unwrap_or_default();
+        let name = Path::new(&it.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let cur_exists = Path::new(&it.path).exists();
+        let cands: Vec<&DiskFile> = by_name
+            .get(&name)
+            .map(|v| v.iter().map(|&i| &disk[i]).filter(|d| pkey(&d.path) != pkey(&it.path)).collect())
+            .unwrap_or_default();
+        let mut base = Row::new(svc, &it.title, &it.detail);
+        base.library = it.library.clone();
+        base.library_id = it.library_id.clone();
+        base.item_id = it.library_id.parse::<i64>().unwrap_or(0);
+        base.item_path = loc.clone();
+        base.current_path = it.path.clone();
+        base.size = it.size;
+        base.quality = quality_from_name(&name);
+        base.res = parse_res(&name);
+        base.quality_rank = quality_source_rank(&base.quality);
+        if cur_exists && !cands.is_empty() {
+            let group = format!("{}-{}-{}", svc.name(), it.library_id, it.key);
+            let mut all: Vec<(String, u64)> = vec![(it.path.clone(), it.size)];
+            all.extend(cands.iter().map(|d| (d.path.clone(), d.size)));
+            for (p, size) in all {
+                let mut r = base.clone();
+                r.status = Status::Duplicate;
+                r.on_disk = true;
+                r.size = size;
+                r.hash = quick_hash(&p, size);
+                r.found_path = Some(p);
+                r.group = Some(group.clone());
+                r.note = format!("{} library '{}' — same file found on more than one drive", svc.name(), it.library);
+                rows.push(r);
+            }
+        } else if cur_exists {
+            continue; // fine
+        } else if let Some(d) = cands
+            .iter()
+            .find(|d| it.size > 0 && d.size == it.size)
+            .or_else(|| cands.first())
+        {
+            let mut r = base;
+            r.status = Status::Relink;
+            r.on_disk = true;
+            r.found_path = Some(d.path.clone());
+            if r.size == 0 {
+                r.size = d.size;
+            }
+            match new_location(&it.path, &loc, &d.path) {
+                Some(nl) if !loc.is_empty() => {
+                    *votes
+                        .entry((it.library_id.clone(), loc.clone()))
+                        .or_default()
+                        .entry(nl.clone())
+                        .or_default() += 1;
+                    r.note = format!("{} library '{}': folder {} -> {}", svc.name(), it.library, loc, nl);
+                    r.new_item_path = Some(nl);
+                    r.action = Action::Relink;
+                    r.selected = true;
+                }
+                _ => {
+                    r.note = format!("Found on disk under a different folder layout — add the folder to '{}' manually", it.library);
+                    r.action = Action::ManualReview;
+                }
+            }
+            rows.push(r);
+        } else {
+            let mut r = base;
+            r.status = Status::Missing;
+            r.note = missing_note(&it.path);
+            r.action = Action::ManualReview;
+            rows.push(r);
+        }
+    }
+    // Each old library folder moves to one new folder: the one most files agree on.
+    let winners: HashMap<(String, String), String> = votes
+        .into_iter()
+        .filter_map(|(k, v)| v.into_iter().max_by_key(|(_, n)| *n).map(|(p, _)| (k, p)))
+        .collect();
+    for r in rows.iter_mut().filter(|r| r.action == Action::Relink) {
+        let lib_key = (r.library_id.clone(), r.item_path.clone());
+        if let (Some(w), Some(n)) = (winners.get(&lib_key), &r.new_item_path) {
+            if pkey(w) != pkey(n) {
+                r.action = Action::ManualReview;
+                r.selected = false;
+                r.note = format!("Most files of '{}' moved to {w}; this one is elsewhere — review manually", r.library);
+            }
+        }
+    }
+    rows
 }
 
 /// Conflicting relink targets and drives that vanished mid-scan.

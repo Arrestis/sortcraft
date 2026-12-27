@@ -4,6 +4,7 @@ mod app;
 mod arr;
 mod demo;
 mod hat;
+mod media;
 mod launch;
 mod model;
 mod ops;

@@ -287,6 +287,38 @@ pub fn rows() -> Vec<Row> {
     lib_dup.action = Action::ManualReview;
     lib_dup.note = "Movie added twice (ids 41 and 97) — remove one in Radarr".into();
     v.push(lib_dup);
+    // Plex / Jellyfin: library folders on the failed G: drive now live on E: and F:.
+    let media = [
+        (Plex, "Movies", "1", "Glass Meridian", "(2019)", r"G:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", r"F:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", 9800, "Bluray-1080p"),
+        (Plex, "Movies", "1", "The Long Tide", "(2022)", r"G:\Movies\The Long Tide (2022)\The.Long.Tide.2022.1080p.WEB-DL.mkv", r"F:\Movies\The Long Tide (2022)\The.Long.Tide.2022.1080p.WEB-DL.mkv", 5600, "WEBDL-1080p"),
+        (Jellyfin, "Movies", "f3a9c1", "Glass Meridian", "(2019)", r"G:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", r"F:\Movies\Glass Meridian (2019)\Glass.Meridian.2019.1080p.BluRay.mkv", 9800, "Bluray-1080p"),
+        (Jellyfin, "Shows", "b7d204", "Harbor Lights", "S01E01", r"G:\TV\Harbor Lights\Season 01\Harbor.Lights.S01E01.1080p.WEB-DL.mkv", r"E:\TV\Harbor Lights\Season 01\Harbor.Lights.S01E01.1080p.WEB-DL.mkv", 2140, "WEBDL-1080p"),
+    ];
+    for (s, lib, lib_id, title, detail, cur, found, mb, q) in media {
+        let mut r = row(s, title, detail, cur, Some(found), Relink, mb, q, "");
+        let old = if cur.contains(r"\TV\") { r"G:\TV" } else { r"G:\Movies" };
+        let new = if cur.contains(r"\TV\") { r"E:\TV" } else { r"F:\Movies" };
+        r.library = lib.into();
+        r.library_id = lib_id.into();
+        r.item_path = old.into();
+        r.new_item_path = Some(new.into());
+        r.note = format!("{} library '{lib}': folder {old} -> {new}", s.name());
+        v.push(r);
+    }
+    let mut m = row(
+        Plex,
+        "Echo Basin",
+        "(2018)",
+        r"G:\Movies\Echo Basin (2018)\Echo.Basin.2018.1080p.BluRay.mkv",
+        None,
+        Missing,
+        8800,
+        "Bluray-1080p",
+        "Drive G:\\ is offline",
+    );
+    m.library = "Movies".into();
+    m.library_id = "1".into();
+    v.push(m);
     v
 }
 
@@ -331,5 +363,9 @@ pub fn counts() -> LibCounts {
         movie_files: 1_241,
         sonarr_roots: vec![r"D:\TV".into(), r"E:\TV".into()],
         radarr_roots: vec![r"E:\Movies".into(), r"F:\Movies".into()],
+        plex_items: 10_498,
+        jellyfin_items: 10_377,
+        plex_libs: vec![r"Movies — G:\Movies".into(), r"TV Shows — D:\TV".into()],
+        jellyfin_libs: vec![r"Movies — G:\Movies".into(), r"Shows — G:\TV".into()],
     }
 }

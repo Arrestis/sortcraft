@@ -61,6 +61,35 @@ manual overrides, a Recycle Bin default, and a scalable window layout.
   **Delete Duplicates** requires typing `DELETE`; permanent deletion also requires an extra
   acknowledgement checkbox.
 
+### Clear options: relink libraries, and Consolidate / Delete / Both for duplicates
+
+SortCraft works with **Sonarr, Radarr, Plex and Jellyfin**. Pick any combination with the four
+toggles at the top (or the checkboxes on the Dashboard). The Dashboard opens with two cards:
+
+1. **Scan drives & relink libraries.** **Scan drives** is a Dry-Run that reads the selected apps and
+   the selected HDDs and changes nothing. **Relink libraries** shows every relink and asks before
+   applying. Sonarr/Radarr relinks update the series/movie folder and root folder. Plex/Jellyfin
+   relinks repoint the library folder, using the folder most moved files agree on. Every changed
+   library is then rescanned (Sonarr/Radarr refresh commands, Plex section refresh, Jellyfin
+   library refresh).
+2. **Duplicates: what should happen to the extra copies?**
+   - **Consolidate.** Keep the best copy, point the libraries at it, and move the extra copies to
+     the Quarantine folder. Nothing is deleted.
+   - **Delete.** Keep the best copy and delete the extra copies (Recycle Bin by default).
+   - **Both.** Keep the best copy, delete copies that are identical to it (same size and
+     fingerprint), and move other lower-quality versions to Quarantine.
+
+The same three choices are on the toolbar and on the Duplicates page, above the red launch
+button. The confirmation dialog lists every kept, quarantined and deleted file. To confirm, type
+`DELETE`, or `MOVE` when nothing will be deleted.
+
+Plex needs its server URL (default `http://localhost:32400`) and an `X-Plex-Token`. Jellyfin needs
+its URL (default `http://localhost:8096`) and an API key from **Dashboard → API Keys**. Their
+database files (`com.plexapp.plugins.library.db`, `library.db`) are backed up with the others
+before anything is changed. Plex/Jellyfin files are matched to the scanned drives by file name
+(with size as a tie-breaker). Copies that Sonarr/Radarr already track are cleaned up through those
+rows, so the same file is never handled twice.
+
 The left navigation rail contains **Dashboard**, **Backups & Safety**, **Drives & Sync**,
 **Duplicates**, **Missing Files**, **Activity Log** and **Settings**. A live console dock at the
 bottom shows Sonarr/Radarr API calls, drive scan progress, warnings and errors. Offline or

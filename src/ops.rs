@@ -288,10 +288,11 @@ pub fn backup(mut cfg: Config, services: Vec<Service>, demo: bool, tx: Tx) {
                     s.name().to_lowercase(),
                     chrono::Local::now().format("%Y%m%d_%H%M%S")
                 ),
-                size: if s == Service::Sonarr {
-                    48_234_496
-                } else {
-                    31_457_280
+                size: match s {
+                    Service::Sonarr => 48_234_496,
+                    Service::Radarr => 31_457_280,
+                    Service::Plex => 212_860_928,
+                    Service::Jellyfin => 96_468_992,
                 },
                 sha256: "3f9a1c0e7b52d4a8".into(),
                 verified: true,
@@ -459,13 +460,73 @@ pub fn apply(mut cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
     cfg.fix_storage(false); // never quarantine into a bare drive root
     let total = plan.len().max(1);
     let mut done = 0usize;
-    let mut rescans: BTreeSet<(u8, i64, String)> = BTreeSet::new();
-    let svc_n = |s: Service| if s == Service::Sonarr { 0u8 } else { 1u8 };
+    let mut rescans = Rescans::default();
+    let svc_n = |s: Service| s.idx() as u8;
 
-    // 1. relinks grouped by library item
+    // 1a. Plex / Jellyfin library folders that moved
+    let mut media_relinks: BTreeMap<(u8, String), (String, Vec<(String, String)>, Vec<usize>)> = BTreeMap::new();
+    for (i, r) in &plan {
+        if r.action == Action::Relink && !r.service.is_arr() {
+            if r.group.is_some() {
+                let res = media_kept_check(r);
+                if res.is_ok() {
+                    rescans.add(r);
+                }
+                tx.send(Msg::ApplyRow(*i, res));
+                done += 1;
+                continue;
+            }
+            let e = media_relinks
+                .entry((svc_n(r.service), r.library_id.clone()))
+                .or_insert((r.library.clone(), vec![], vec![]));
+            if let Some(n) = &r.new_item_path {
+                if !e.1.iter().any(|(o, x)| pkey(o) == pkey(&r.item_path) && pkey(x) == pkey(n)) {
+                    e.1.push((r.item_path.clone(), n.clone()));
+                }
+            }
+            e.2.push(*i);
+        }
+    }
+    for ((sn, lib_id), (lib_name, pairs, idx)) in media_relinks {
+        let s = Service::from_idx(sn as usize);
+        tx.send(Msg::Progress(done as f32 / total as f32, format!("Relinking {} library {lib_name}", s.name())));
+        let res = if demo {
+            std::thread::sleep(Duration::from_millis(150));
+            tx.log(Level::Api, format!("{} update library '{lib_name}' folders (sample data, simulated)", s.name()));
+            Ok(format!("{lib_name} folders -> {} (simulated)", pairs.iter().map(|p| p.1.clone()).collect::<Vec<_>>().join("; ")))
+        } else {
+            crate::media::MediaClient::new(s, cfg.url(s), cfg.key(s)).relink_library(&lib_id, &pairs, &tx)
+        };
+        for (old, new) in &pairs {
+            tx.send(Msg::Audit(
+                AuditEntry::new(
+                    "Relink library folder",
+                    s.name(),
+                    &lib_name,
+                    old,
+                    new,
+                    &match &res {
+                        Ok(m) => format!("ok: {m}"),
+                        Err(e) => format!("error: {e}"),
+                    },
+                    false,
+                )
+                .with_details("relink", 0, 0, false),
+            ));
+        }
+        if res.is_ok() {
+            rescans.media.insert((sn, lib_id.clone(), lib_name.clone()));
+        }
+        for i in idx {
+            tx.send(Msg::ApplyRow(i, res.clone()));
+            done += 1;
+        }
+    }
+
+    // 1b. Sonarr / Radarr relinks grouped by library item
     let mut relinks: BTreeMap<(u8, i64), (String, Vec<usize>)> = BTreeMap::new();
     for (i, r) in &plan {
-        if r.action == Action::Relink {
+        if r.action == Action::Relink && r.service.is_arr() {
             let p = r.new_item_path.clone().unwrap_or_default();
             relinks
                 .entry((svc_n(r.service), r.item_id))
@@ -475,11 +536,7 @@ pub fn apply(mut cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
         }
     }
     for ((sn, id), (new_path, idx)) in relinks {
-        let s = if sn == 0 {
-            Service::Sonarr
-        } else {
-            Service::Radarr
-        };
+        let s = Service::from_idx(sn as usize);
         let title = plan
             .iter()
             .find(|(i, _)| *i == idx[0])
@@ -516,7 +573,7 @@ pub fn apply(mut cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
             done += 1;
         }
         if ok {
-            rescans.insert((sn, id, title));
+            rescans.arr.insert((sn, id, title));
         }
     }
 
@@ -591,7 +648,7 @@ pub fn apply(mut cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
             .with_details(category, r.size, reclaimed, false),
         ));
         if res.is_ok() {
-            rescans.insert((svc_n(r.service), r.item_id, r.title.clone()));
+            rescans.add(r);
         }
         tx.send(Msg::ApplyRow(*i, res));
         done += 1;
@@ -603,14 +660,73 @@ pub fn apply(mut cfg: Config, plan: Vec<(usize, Row)>, demo: bool, tx: Tx) {
     tx.send(Msg::ApplyDone);
 }
 
-fn trigger_rescans(cfg: &Config, rescans: BTreeSet<(u8, i64, String)>, demo: bool, tx: &Tx) {
-    let client = |s: Service| Client::new(s, cfg.url(s), cfg.key(s));
-    for (sn, id, title) in rescans {
-        let s = if sn == 0 {
-            Service::Sonarr
+/// Library items (Sonarr/Radarr) and libraries (Plex/Jellyfin) to refresh afterwards.
+#[derive(Default)]
+struct Rescans {
+    arr: BTreeSet<(u8, i64, String)>,
+    media: BTreeSet<(u8, String, String)>,
+}
+impl Rescans {
+    fn add(&mut self, r: &Row) {
+        if r.service.is_arr() {
+            self.arr.insert((r.service.idx() as u8, r.item_id, r.title.clone()));
         } else {
-            Service::Radarr
+            self.media.insert((r.service.idx() as u8, r.library_id.clone(), r.library.clone()));
+        }
+    }
+}
+
+/// A kept Plex/Jellyfin duplicate copy needs no API change when it sits inside the
+/// same library folder: the library rescan picks it up.
+fn media_kept_check(r: &Row) -> Result<String, String> {
+    let f = r.target_file();
+    if r.item_path.is_empty() || path_under(f, &r.item_path) {
+        Ok(format!("kept copy is inside library '{}' — rescan will pick it up", r.library))
+    } else {
+        Err(format!(
+            "kept copy {f} is outside the '{}' library folders — add its folder in {} first",
+            r.library,
+            r.service.name()
+        ))
+    }
+}
+
+fn trigger_rescans(cfg: &Config, rescans: Rescans, demo: bool, tx: &Tx) {
+    let mut jellyfin_done = false;
+    for (sn, lib_id, lib_name) in &rescans.media {
+        let s = Service::from_idx(*sn as usize);
+        if s == Service::Jellyfin && jellyfin_done {
+            continue;
+        }
+        jellyfin_done |= s == Service::Jellyfin;
+        let res = if demo {
+            tx.log(Level::Api, format!("{} library scan '{lib_name}' (sample data, simulated)", s.name()));
+            Ok(())
+        } else {
+            crate::media::MediaClient::new(s, cfg.url(s), cfg.key(s)).refresh(lib_id, tx)
         };
+        if res.is_ok() {
+            tx.log(Level::Ok, format!("{} library scan queued for {lib_name}", s.name()));
+        }
+        tx.send(Msg::Audit(
+            AuditEntry::new(
+                "API library scan",
+                s.name(),
+                lib_name,
+                "",
+                "",
+                &match &res {
+                    Ok(_) => "queued".to_string(),
+                    Err(e) => format!("error: {e}"),
+                },
+                false,
+            )
+            .with_details("api", 0, 0, false),
+        ));
+    }
+    let client = |s: Service| Client::new(s, cfg.url(s), cfg.key(s));
+    for (sn, id, title) in rescans.arr {
+        let s = Service::from_idx(sn as usize);
         let bodies = if s == Service::Sonarr {
             vec![
                 json!({"name": "RescanSeries", "seriesId": id}),
@@ -672,8 +788,8 @@ pub fn delete_duplicates(
     let mut deleted = 0usize;
     let mut errors = 0usize;
     let mut reclaimed = 0u64;
-    let mut rescans: BTreeSet<(u8, i64, String)> = BTreeSet::new();
-    let svc_n = |s: Service| if s == Service::Sonarr { 0u8 } else { 1u8 };
+    let mut quarantined = 0usize;
+    let mut rescans = Rescans::default();
 
     tx.send(Msg::Progress(0.05, "Recording kept copies…".into()));
     // A manually kept copy may live on a different path than the library currently records.
@@ -695,13 +811,15 @@ pub fn delete_duplicates(
                     }
                 ),
             );
-            let res = if new_path.is_empty() {
+            let res = if !r.service.is_arr() {
+                media_kept_check(r)
+            } else if new_path.is_empty() {
                 Err("no target folder for the kept copy".to_string())
             } else {
                 apply_relink(&cfg, r.service, r.item_id, &new_path, &r.title, demo, &tx)
             };
             if res.is_ok() {
-                rescans.insert((svc_n(r.service), r.item_id, r.title.clone()));
+                rescans.add(r);
             } else if let Some(g) = &r.group {
                 failed_groups.insert(g.clone());
             }
@@ -776,9 +894,11 @@ pub fn delete_duplicates(
 
     for (i, r) in &delete_plan {
         let file = r.target_file().to_string();
+        // Consolidate (and the non-identical half of "Both") moves the copy to Quarantine.
+        let quarantine = r.action == Action::KeepQuarantine;
         tx.send(Msg::Progress(
-            0.1 + 0.75 * (deleted + errors) as f32 / total as f32,
-            format!("Deleting {file}"),
+            0.1 + 0.75 * (deleted + quarantined + errors) as f32 / total as f32,
+            format!("{} {file}", if quarantine { "Quarantining" } else { "Deleting" }),
         ));
         if let Some(g) = &r.group {
             if failed_groups.contains(g) {
@@ -791,6 +911,45 @@ pub fn delete_duplicates(
             }
         }
         let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(r.size);
+        if quarantine {
+            let dest = quarantine_dest(&cfg.quarantine_dir, r.service, &file);
+            let res: Result<String, String> = if demo {
+                std::thread::sleep(Duration::from_millis(140));
+                Ok(format!("moved to {} (simulated)", dest.display()))
+            } else if !Path::new(&file).is_file() {
+                Err("file no longer exists (drive disconnected or already removed)".into())
+            } else {
+                move_file(Path::new(&file), &dest).map(|_| format!("moved to {}", dest.display()))
+            };
+            match &res {
+                Ok(m) => {
+                    quarantined += 1;
+                    tx.log(Level::Ok, format!("Quarantine {file} -> {m}"));
+                    rescans.add(r);
+                }
+                Err(e) => {
+                    errors += 1;
+                    tx.log(Level::Error, format!("Quarantine {file} failed: {e}"));
+                }
+            }
+            tx.send(Msg::Audit(
+                AuditEntry::new(
+                    "Quarantine",
+                    r.service.name(),
+                    &format!("{} {}", r.title, r.detail),
+                    &file,
+                    &dest.to_string_lossy(),
+                    &match &res {
+                        Ok(m) => format!("ok: {m}"),
+                        Err(e) => format!("error: {e}"),
+                    },
+                    false,
+                )
+                .with_details("quarantine", size, 0, false),
+            ));
+            tx.send(Msg::ApplyRow(*i, res));
+            continue;
+        }
         let mut to = String::new();
         let res: Result<String, String> = if demo {
             std::thread::sleep(Duration::from_millis(140));
@@ -844,14 +1003,14 @@ pub fn delete_duplicates(
             .with_details("delete", size, if ok { size } else { 0 }, false),
         ));
         if ok {
-            rescans.insert((svc_n(r.service), r.item_id, r.title.clone()));
+            rescans.add(r);
         }
         tx.send(Msg::ApplyRow(*i, res));
     }
 
     tx.send(Msg::Progress(
         0.9,
-        "Refreshing affected Sonarr/Radarr items…".into(),
+        "Refreshing affected Sonarr/Radarr items and Plex/Jellyfin libraries…".into(),
     ));
     trigger_rescans(&cfg, rescans, demo, &tx);
 
@@ -865,8 +1024,9 @@ pub fn delete_duplicates(
         services.into_iter().collect::<Vec<_>>().join(" + ")
     };
     let summary = format!(
-        "{} files kept, {} files deleted, {} reclaimed via {} ({} errors)",
+        "{} files kept, {} moved to Quarantine, {} deleted, {} reclaimed via {} ({} errors)",
         kept_rows.len(),
+        quarantined,
         deleted,
         human_size(reclaimed),
         cfg.delete_mode.label(),
@@ -891,6 +1051,7 @@ pub fn delete_duplicates(
     tx.send(Msg::Progress(1.0, "Duplicate cleanup finished".into()));
     tx.send(Msg::DeleteDone {
         deleted,
+        quarantined,
         kept: kept_rows.len(),
         errors,
         reclaimed,
@@ -1081,7 +1242,10 @@ mod tests {
             ctx: eframe::egui::Context::default(),
         };
         let mut rows = crate::demo::rows();
-        let rules = Rules::default();
+        let rules = Rules {
+            loser_action: LoserAction::Delete,
+            ..Rules::default()
+        };
         consolidate(&mut rows, &rules);
         let plan: Vec<(usize, Row)> = rows
             .iter()
@@ -1108,6 +1272,7 @@ mod tests {
                     kept,
                     errors,
                     reclaimed,
+                    ..
                 } => done = Some((deleted, kept, errors, reclaimed)),
                 _ => {}
             }
@@ -1125,6 +1290,37 @@ mod tests {
         let (deleted, kept, errors, reclaimed) = done.unwrap();
         assert_eq!((deleted, kept, errors), (3, 2, 0));
         assert!(reclaimed > 50_000_000_000);
+    }
+
+    #[test]
+    fn consolidate_mode_moves_extra_copies_to_quarantine_instead_of_deleting() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Tx {
+            tx,
+            ctx: eframe::egui::Context::default(),
+        };
+        let mut rows = crate::demo::rows();
+        consolidate(&mut rows, &Rules::default());
+        let plan: Vec<(usize, Row)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.group.is_some() && !r.keep && r.on_disk && r.selected)
+            .map(|(i, r)| (i, r.clone()))
+            .collect();
+        let kept: Vec<Row> = rows.iter().filter(|r| r.group.is_some() && r.keep).cloned().collect();
+        delete_duplicates(Config::default(), plan, kept, true, tx);
+        let mut q = None;
+        let mut audits = vec![];
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Msg::Audit(e) => audits.push(e),
+                Msg::DeleteDone { deleted, quarantined, .. } => q = Some((deleted, quarantined)),
+                _ => {}
+            }
+        }
+        assert_eq!(q, Some((0, 3)));
+        assert!(audits.iter().any(|e| e.operation == "Quarantine" && e.category == "quarantine"));
+        assert!(!audits.iter().any(|e| e.operation == "Delete"));
     }
 
     #[test]
@@ -1149,7 +1345,10 @@ mod tests {
             ctx: eframe::egui::Context::default(),
         };
         let mut rows = crate::demo::rows();
-        let rules = Rules::default();
+        let rules = Rules {
+            loser_action: LoserAction::Delete,
+            ..Rules::default()
+        };
         consolidate(&mut rows, &rules);
         let chosen = rows
             .iter()
@@ -1189,6 +1388,6 @@ mod tests {
             .find(|e| e.category == "summary")
             .expect("summary");
         assert!(summary.reclaimed_bytes > 90_000_000_000);
-        assert!(summary.result.contains("3 files deleted"));
+        assert!(summary.result.contains("3 deleted"));
     }
 }

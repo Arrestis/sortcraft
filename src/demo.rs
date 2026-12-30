@@ -332,10 +332,17 @@ pub fn drives() -> Vec<DriveInfo> {
             error: None,
         },
         DriveInfo {
-            path: r"E:\".into(),
+            path: r"E:\TV".into(),
             online: true,
-            files: 2310,
-            bytes: 7_480_000_000_000,
+            files: 1402,
+            bytes: 3_910_000_000_000,
+            error: None,
+        },
+        DriveInfo {
+            path: r"E:\Movies".into(),
+            online: true,
+            files: 908,
+            bytes: 3_570_000_000_000,
             error: None,
         },
         DriveInfo {

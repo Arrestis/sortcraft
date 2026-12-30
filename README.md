@@ -90,6 +90,23 @@ before anything is changed. Plex/Jellyfin files are matched to the scanned drive
 (with size as a tie-breaker). Copies that Sonarr/Radarr already track are cleaned up through those
 rows, so the same file is never handled twice.
 
+### Scan a folder, not just a whole drive
+
+In **Settings → Drives & folders to scan** (at the top of Settings), or with **+ Add folder…** on
+the Dashboard, you can add either a whole drive (`D:\`) or just a folder on it (`E:\Media\TV`).
+Use **Choose folder…** to pick one, type a path, or click a drive letter to add the whole drive.
+Each entry can be changed or removed later.
+
+- Only these locations are scanned. Library linking (relinks), Plex/Jellyfin folder repointing and
+  duplicate sorting only use files found there.
+- Overlapping entries are merged. Adding `E:\Media` replaces `E:\Media\TV` and
+  `E:\Media\Movies`, and a folder that is already covered is not added twice.
+- **Only move or delete files inside these drives / folders** (on by default) keeps duplicate
+  clean-up from ever touching a copy outside the list. Such copies are still shown, and the
+  Duplicates page says how many are being left alone.
+- An offline drive or a folder that was moved or renamed is reported by name, and the entries on
+  it are listed as Missing.
+
 ### Dry-Run switch and automatic database backup
 
 The Dry-Run switch, the mode banner, the **Safety Lock** list in the sidebar and **Apply Changes**

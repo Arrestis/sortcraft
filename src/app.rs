@@ -653,6 +653,7 @@ impl App {
                 r.selected
                     && r.action.is_change()
                     && (!self.relink_only || r.action == Action::Relink)
+                    && (r.action == Action::Relink || self.file_action_allowed(r))
                     && !r.applied
                     && r.error.is_none()
                     && self.in_services(r)
@@ -660,13 +661,59 @@ impl App {
             .map(|(i, r)| (i, r.clone()))
             .collect()
     }
+    /// Add a drive or folder to the scan list (merging overlaps) and report the result.
+    pub(crate) fn add_folder(&mut self, p: &str) {
+        match add_scan_folder(&mut self.cfg.drives, p) {
+            Ok(m) => {
+                self.log(Level::Ok, format!("{m}. Run Scan drives to include it."));
+                if self.shot.is_none() {
+                    let _ = self.cfg.save();
+                }
+            }
+            Err(e) => self.banners.push((Level::Warn, format!("Not added: {e}."))),
+        }
+    }
+
+    /// Drives and folders being scanned (sample data uses its own list).
+    fn scan_folders(&self) -> Vec<String> {
+        if self.demo && !self.drives_info.is_empty() {
+            self.drives_info.iter().map(|d| d.path.clone()).collect()
+        } else {
+            self.cfg.drives.clone()
+        }
+    }
+    /// With "only inside folders" on, a copy outside the scan folders is never moved or deleted.
+    fn file_action_allowed(&self, r: &Row) -> bool {
+        if !self.cfg.only_inside_folders {
+            return true;
+        }
+        let f = self.scan_folders();
+        f.is_empty() || in_folders(r.target_file(), &f)
+    }
+    /// Extra duplicate copies left alone because they are outside the scan folders.
+    fn outside_copies(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| {
+                self.in_services(r)
+                    && r.group.is_some()
+                    && r.on_disk
+                    && !r.keep
+                    && !r.applied
+                    && r.selected
+                    && r.error.is_none()
+                    && !self.file_action_allowed(r)
+            })
+            .count()
+    }
     /// Lower-ranked duplicate copies queued for post-sync cleanup.
     fn delete_plan(&self) -> Vec<(usize, Row)> {
         self.rows
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                self.in_services(r)
+                self.file_action_allowed(r)
+                    && self.in_services(r)
                     && r.group.is_some()
                     && r.on_disk
                     && r.error.is_none()

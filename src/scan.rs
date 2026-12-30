@@ -259,27 +259,37 @@ fn walk_drives(cfg: &Config, tx: &Tx) -> (Vec<DiskFile>, Vec<DriveInfo>, Vec<(Le
     let mut infos = vec![];
     let mut banners = vec![];
     let q = pkey(&cfg.quarantine_dir);
-    let total = cfg.drives.len().max(1);
-    for (di, d) in cfg.drives.iter().enumerate() {
+    // Overlapping entries (a drive and a folder on it) are scanned once.
+    let mut folders: Vec<String> = vec![];
+    for d in &cfg.drives {
+        let _ = add_scan_folder(&mut folders, d);
+    }
+    let total = folders.len().max(1);
+    for (di, d) in folders.iter().enumerate() {
+        let what = folder_label(d);
         let mut info = DriveInfo {
             path: d.clone(),
             ..Default::default()
         };
         let root = Path::new(d);
         if !root.exists() {
-            info.error = Some("Drive or folder is offline / not found".into());
-            tx.log(Level::Error, format!("Drive {d} is offline — skipped"));
+            info.error = Some(if is_whole_drive(d) {
+                "Drive is offline / not found".into()
+            } else {
+                "Folder not found (drive offline, or folder moved/renamed)".into()
+            });
+            tx.log(Level::Error, format!("{what} is offline or not found — skipped"));
             banners.push((
                 Level::Warn,
                 format!(
-                    "Drive {d} is offline or unplugged. Entries on it are reported as Missing."
+                    "{what} is offline or not found. Entries on it are reported as Missing."
                 ),
             ));
             infos.push(info);
             continue;
         }
         info.online = true;
-        tx.log(Level::Scan, format!("Scanning {d} for video files…"));
+        tx.log(Level::Scan, format!("Scanning {} for video files…", what.to_lowercase()));
         let mut errors = 0usize;
         let walker = walkdir::WalkDir::new(root)
             .follow_links(false)
@@ -332,7 +342,7 @@ fn walk_drives(cfg: &Config, tx: &Tx) -> (Vec<DiskFile>, Vec<DriveInfo>, Vec<(Le
         }
         if !root.exists() {
             let msg =
-                format!("Drive {d} disconnected during the scan — results for it are incomplete");
+                format!("{what} disconnected during the scan — results for it are incomplete");
             tx.log(Level::Error, msg.clone());
             banners.push((Level::Error, msg.clone()));
             info.online = false;
@@ -773,7 +783,7 @@ pub fn run(cfg: Config, sel: [bool; 4], tx: Tx) -> Result<ScanOutput, String> {
     if cfg.drives.is_empty() {
         banners.push((
             Level::Warn,
-            "No HDD drives/folders selected — add them in Settings to find relocated files.".into(),
+            "No drives or folders selected — add a whole drive or a folder in Settings (or on the Dashboard) to find relocated files.".into(),
         ));
     }
     tx.send(Msg::Progress(0.35, "Scanning drives…".into()));

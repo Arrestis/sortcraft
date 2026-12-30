@@ -378,6 +378,8 @@ pub struct Config {
     pub use_jellyfin: bool,
     /// Deleted duplicates go to the Windows Recycle Bin by default.
     pub delete_mode: DeleteMode,
+    /// Only move or delete files that sit inside the selected scan folders.
+    pub only_inside_folders: bool,
     /// UI scale factor (0.75 - 1.50).
     pub ui_scale: f32,
     pub rules: Rules,
@@ -419,6 +421,7 @@ impl Default for Config {
             use_plex: false,
             use_jellyfin: false,
             delete_mode: DeleteMode::RecycleBin,
+            only_inside_folders: true,
             ui_scale: 1.0,
             rules: Rules::default(),
         }
@@ -694,6 +697,69 @@ pub fn human_size(b: u64) -> String {
 /// Lower-cased, forward-slash path for comparisons.
 pub fn pkey(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Tidy a drive or folder path typed or picked by the user: `e:` -> `E:\`,
+/// `E:\Media\` -> `E:\Media`.
+pub fn normalize_folder(p: &str) -> String {
+    let t = p.trim().trim_matches('"').replace('/', "\\");
+    let t = t.trim_end_matches('\\');
+    let mut c = t.chars();
+    match (c.next(), c.next()) {
+        (Some(l), Some(':')) if l.is_ascii_alphabetic() => {
+            let rest = &t[2..];
+            if rest.is_empty() {
+                format!("{}:\\", l.to_ascii_uppercase())
+            } else {
+                format!("{}:{}", l.to_ascii_uppercase(), rest)
+            }
+        }
+        _ => t.to_string(),
+    }
+}
+
+/// True for a whole drive such as "D:\\".
+pub fn is_whole_drive(p: &str) -> bool {
+    let n = normalize_folder(p);
+    n.len() == 3 && n.ends_with(":\\")
+}
+
+/// "Drive D:\\" or "Folder E:\Media" for messages.
+pub fn folder_label(p: &str) -> String {
+    if is_whole_drive(p) {
+        format!("Drive {p}")
+    } else {
+        format!("Folder {p}")
+    }
+}
+
+/// Add a drive or folder to the scan list. A folder already inside a listed entry is
+/// refused; listed folders inside the new entry are replaced by it.
+pub fn add_scan_folder(list: &mut Vec<String>, p: &str) -> Result<String, String> {
+    let n = normalize_folder(p);
+    if n.is_empty() {
+        return Err("type or choose a drive or folder first".into());
+    }
+    if let Some(e) = list.iter().find(|e| path_under(&n, e)) {
+        return Err(if pkey(e) == pkey(&n) {
+            format!("{n} is already in the list")
+        } else {
+            format!("{n} is already covered by {e}")
+        });
+    }
+    let inner: Vec<String> = list.iter().filter(|e| path_under(e, &n)).cloned().collect();
+    list.retain(|e| !path_under(e, &n));
+    list.push(n.clone());
+    Ok(if inner.is_empty() {
+        format!("Added {}", folder_label(&n))
+    } else {
+        format!("Added {} (replaces {})", folder_label(&n), inner.join(", "))
+    })
+}
+
+/// Is `path` inside any of the scan folders?
+pub fn in_folders(path: &str, folders: &[String]) -> bool {
+    folders.iter().any(|f| path_under(path, f))
 }
 
 pub fn path_under(p: &str, root: &str) -> bool {
@@ -1089,5 +1155,32 @@ mod dup_mode_tests {
         assert_eq!(ident.action, Action::KeepDelete);
         assert_eq!(lower.action, Action::KeepQuarantine);
         assert_eq!(rows.iter().filter(|r| r.keep).count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    #[test]
+    fn folders_are_normalised_and_merged() {
+        assert_eq!(normalize_folder("e:"), r"E:\");
+        assert_eq!(normalize_folder(r"e:\Media\"), r"E:\Media");
+        assert!(is_whole_drive("d:"));
+        assert!(!is_whole_drive(r"D:\TV"));
+        let mut l = vec![];
+        assert!(add_scan_folder(&mut l, r"E:\Media\TV").is_ok());
+        assert!(add_scan_folder(&mut l, r"E:\Media\Movies").is_ok());
+        // a folder inside an existing one is refused
+        assert!(add_scan_folder(&mut l, r"E:\Media\TV\Show").is_err());
+        assert!(add_scan_folder(&mut l, r"e:\media\tv").is_err());
+        // the parent replaces both children
+        let msg = add_scan_folder(&mut l, r"E:\Media").unwrap();
+        assert!(msg.contains("replaces"));
+        assert_eq!(l, vec![r"E:\Media".to_string()]);
+        assert!(in_folders(r"E:\Media\TV\ep.mkv", &l));
+        assert!(!in_folders(r"E:\Downloads\ep.mkv", &l));
+        // the whole drive replaces the folder
+        add_scan_folder(&mut l, "E:").unwrap();
+        assert_eq!(l, vec![r"E:\".to_string()]);
     }
 }

@@ -74,6 +74,10 @@ pub struct App {
     has_pending_changes: bool,
     /// Test hook (`--fail-backup`, sample data only): the automatic backup reports a failure.
     demo_fail_backup: bool,
+    /// The drive search for TV / Movies folders is running.
+    folders_searching: bool,
+    /// Sample data's media folders (kept apart so they are never saved to settings).
+    demo_folders: Vec<MediaFolder>,
     confirm_open: bool,
     confirm_text: String,
     confirm_delete_ok: bool,
@@ -405,6 +409,8 @@ impl App {
             safety_lock: SafetyLock::default(),
             has_pending_changes: false,
             demo_fail_backup: false,
+            folders_searching: false,
+            demo_folders: vec![],
             confirm_open: false,
             confirm_text: String::new(),
             confirm_delete_ok: false,
@@ -429,6 +435,9 @@ impl App {
         if shot.is_none() {
             app.audit = ops::load_audit(&app.cfg);
             app.audit_saved = app.audit.len();
+            if app.cfg.auto_find_folders {
+                app.start_folder_search();
+            }
         }
         app.log(
             Level::Info,
@@ -513,6 +522,7 @@ impl App {
         self.rows = demo::rows();
         consolidate(&mut self.rows, &self.cfg.rules);
         self.drives_info = demo::drives();
+        self.demo_folders = demo::folders();
         self.counts = demo::counts();
         self.scan_done_at = Some(chrono::Local::now());
         self.scan_for = [true; 4];
@@ -594,7 +604,7 @@ impl App {
         for (l, t) in lines {
             self.log(l, t);
         }
-        self.banners.push((Level::Warn, "Drive G:\\ is offline or unplugged. 3 library entries on it were not found on any other drive.".into()));
+        self.banners.push((Level::Warn, "TV and Movies folders on drive G:\\ are offline. 3 library entries on it were not found in any other TV or Movies folder.".into()));
         self.plan_audit();
     }
 
@@ -662,11 +672,85 @@ impl App {
             .collect()
     }
     /// Add a drive or folder to the scan list (merging overlaps) and report the result.
+    /// Search every drive for TV / Movies folders in the background.
+    pub(crate) fn start_folder_search(&mut self) {
+        if self.folders_searching {
+            return;
+        }
+        self.folders_searching = true;
+        self.log(Level::Scan, "Searching all drives for TV and Movies folders…");
+        let skip = vec![self.cfg.data_dir.clone(), self.cfg.quarantine_dir.clone(), self.cfg.backup_dir.clone()];
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (found, roots) = crate::folders::discover(&skip);
+            tx.send(Msg::FoldersFound(found, roots));
+        });
+    }
+
+    fn on_folders_found(&mut self, found: Vec<(String, MediaKind)>, roots: Vec<String>) {
+        self.folders_searching = false;
+        let ignored: Vec<String> = self.cfg.ignored_folders.iter().map(|p| pkey(p)).collect();
+        let mut added = vec![];
+        for (p, kind) in &found {
+            if ignored.contains(&pkey(p)) {
+                continue;
+            }
+            if add_media_folder(&mut self.cfg.media_folders, p, *kind, true).is_ok() {
+                added.push(format!("{p} ({})", kind.label()));
+            }
+        }
+        let tv = found.iter().filter(|f| f.1 == MediaKind::Tv).count();
+        let mv = found.len() - tv;
+        self.log(
+            Level::Ok,
+            format!(
+                "Drive search finished ({}): {tv} TV and {mv} Movies folders found{}.",
+                if roots.is_empty() { "no drives".to_string() } else { roots.join(" ") },
+                if added.is_empty() { String::new() } else { format!(", {} new", added.len()) }
+            ),
+        );
+        for a in &added {
+            self.log(Level::Info, format!("Added media folder {a}"));
+        }
+        if !added.is_empty() {
+            self.banners.push((
+                Level::Info,
+                format!(
+                    "Found {} new media {} on your drives — TV folders are used for Sonarr, Movies folders for Radarr, Plex and Jellyfin look at both. Review them in Settings > Media folders.",
+                    added.len(),
+                    if added.len() == 1 { "folder" } else { "folders" }
+                ),
+            ));
+            let _ = self.cfg.save();
+        }
+    }
+
+    /// The media folders in use (sample data has its own list).
+    pub(crate) fn media_folders(&self) -> &Vec<MediaFolder> {
+        if self.demo {
+            &self.demo_folders
+        } else {
+            &self.cfg.media_folders
+        }
+    }
+    pub(crate) fn media_folders_mut(&mut self) -> &mut Vec<MediaFolder> {
+        if self.demo {
+            &mut self.demo_folders
+        } else {
+            &mut self.cfg.media_folders
+        }
+    }
+
+    /// Add a TV / Movies folder picked by hand (role guessed from its name).
     pub(crate) fn add_folder(&mut self, p: &str) {
-        match add_scan_folder(&mut self.cfg.drives, p) {
+        let kind = MediaKind::guess_loose(p);
+        let demo = self.demo;
+        let res = add_media_folder(self.media_folders_mut(), p, kind, false);
+        match res {
             Ok(m) => {
-                self.log(Level::Ok, format!("{m}. Run Scan drives to include it."));
-                if self.shot.is_none() {
+                self.cfg.ignored_folders.retain(|i| pkey(i) != pkey(p));
+                self.log(Level::Ok, format!("{m}. Change TV / Movies in Settings if needed, then Scan folders."));
+                if self.shot.is_none() && !demo {
                     let _ = self.cfg.save();
                 }
             }
@@ -674,13 +758,26 @@ impl App {
         }
     }
 
-    /// Drives and folders being scanned (sample data uses its own list).
-    fn scan_folders(&self) -> Vec<String> {
-        if self.demo && !self.drives_info.is_empty() {
-            self.drives_info.iter().map(|d| d.path.clone()).collect()
-        } else {
-            self.cfg.drives.clone()
+    /// Remove a media folder; an auto-found one is remembered so the search won't re-add it.
+    pub(crate) fn remove_folder(&mut self, i: usize) {
+        let demo = self.demo;
+        let list = self.media_folders_mut();
+        if i >= list.len() {
+            return;
         }
+        let f = list.remove(i);
+        if f.auto && !demo {
+            self.cfg.ignored_folders.push(f.path.clone());
+        }
+        self.log(Level::Info, format!("Removed media folder {} ({}).", f.path, f.kind.label()));
+        if self.shot.is_none() && !demo {
+            let _ = self.cfg.save();
+        }
+    }
+
+    /// Enabled media folders being scanned.
+    fn scan_folders(&self) -> Vec<String> {
+        self.media_folders().iter().filter(|f| f.enabled).map(|f| f.path.clone()).collect()
     }
     /// With "only inside folders" on, a copy outside the scan folders is never moved or deleted.
     fn file_action_allowed(&self, r: &Row) -> bool {
@@ -1306,6 +1403,7 @@ impl App {
                     }
                 }
                 Msg::AutoBackupDone(generation, recs) => self.on_auto_backup_done(generation, recs),
+                Msg::FoldersFound(found, roots) => self.on_folders_found(found, roots),
                 Msg::ApplyRow(i, r) => {
                     if let Some(row) = self.rows.get_mut(i) {
                         match r {
@@ -1947,10 +2045,10 @@ impl App {
         if tool_button(
             ui,
             "🔍",
-            "Scan Drives",
+            "Scan Folders",
             idle,
             NAV_ACTIVE,
-            "Dry-Run: read Sonarr, Radarr, Plex and Jellyfin (whichever are selected) and scan the selected drives. Nothing is changed.",
+            "Dry-Run: read Sonarr, Radarr, Plex and Jellyfin (whichever are selected) and scan the TV and Movies folders. Nothing is changed.",
         ) {
             self.start_scan(After::Nothing);
         }

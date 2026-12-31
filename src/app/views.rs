@@ -667,7 +667,7 @@ impl App {
                 ui.set_min_height(118.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("1").size(13.0).strong().color(Color32::BLACK).background_color(RELINK));
-                    ui.label(RichText::new("Scan drives & relink libraries").size(15.0).strong().color(WHITE));
+                    ui.label(RichText::new("Scan media folders & relink libraries").size(15.0).strong().color(WHITE));
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -681,38 +681,51 @@ impl App {
                             .on_hover_text(format!("Include {} in the scan and relink", s.name()));
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Folders:").size(12.5).color(TEXT_DIM));
-                    let mut shown: Vec<String> = vec![];
-                    for d in &this.drives_info {
-                        let icon = if is_whole_drive(&d.path) { "🖴" } else { "🗁" };
-                        badge(ui, &format!("{icon} {}", d.path), if d.online { Color32::from_rgb(0x3a, 0x3a, 0x3a) } else { MISSING }, false)
-                            .on_hover_text(if d.online { format!("{} video files", d.files) } else { "offline / not found".to_string() });
-                        shown.push(pkey(&d.path));
-                    }
-                    for d in this.cfg.drives.iter().filter(|d| !shown.contains(&pkey(d))) {
-                        let icon = if is_whole_drive(d) { "🖴" } else { "🗁" };
-                        badge(ui, &format!("{icon} {d}"), Color32::from_rgb(0x2e, 0x3a, 0x4a), false)
-                            .on_hover_text("Not scanned yet — press Scan drives");
-                    }
-                    if this.drives_info.is_empty() && this.cfg.drives.is_empty() {
-                        ui.label(RichText::new("none yet").size(12.0).color(DUP));
-                    }
-                    if ui
-                        .small_button("+ Add folder…")
-                        .on_hover_text("Choose a whole drive or just a folder on it to scan, relink and sort")
-                        .clicked()
-                    {
-                        let mut p = String::new();
-                        Self::browse_folder(&mut p, "Choose a drive or folder to scan");
-                        if !p.is_empty() {
-                            add_folder = Some(p);
+                let folders = this.media_folders().clone();
+                let searching = this.folders_searching;
+                for (kind, label, col) in [
+                    (MediaKind::Tv, "TV = Sonarr:", SONARR),
+                    (MediaKind::Movies, "Movies = Radarr:", RADARR),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized([112.0, 18.0], egui::Label::new(RichText::new(label).size(12.5).color(col)));
+                        let mut any = false;
+                        for f in folders.iter().filter(|f| f.kind == kind) {
+                            any = true;
+                            let info = this.drives_info.iter().find(|d| pkey(&d.path) == pkey(&f.path));
+                            let (fill, tip) = match info {
+                                _ if !f.enabled => (Color32::from_rgb(0x2a, 0x2a, 0x2a), "switched off".to_string()),
+                                Some(d) if !d.online => (MISSING, "not found — drive offline or folder moved".to_string()),
+                                Some(d) => (Color32::from_rgb(0x3a, 0x3a, 0x3a), format!("{} video files", d.files)),
+                                None => (Color32::from_rgb(0x2e, 0x3a, 0x4a), "not scanned yet — press Scan folders".to_string()),
+                            };
+                            badge(ui, &format!("🗁 {}", f.path), fill, false)
+                                .on_hover_text(format!("{} — {tip}{}", kind.label(), if f.auto { " (auto-found)" } else { " (added by you)" }));
                         }
-                    }
-                });
+                        if !any {
+                            ui.label(RichText::new(if searching { "searching…" } else { "none found" }).size(12.0).color(DUP));
+                        }
+                        if kind == MediaKind::Movies {
+                            if searching {
+                                ui.add(egui::Spinner::new().size(12.0));
+                            }
+                            if ui
+                                .small_button("+ Add folder…")
+                                .on_hover_text("Add another TV or Movies folder by hand")
+                                .clicked()
+                            {
+                                let mut p = String::new();
+                                Self::browse_folder(&mut p, "Choose a TV or Movies folder");
+                                if !p.is_empty() {
+                                    add_folder = Some(p);
+                                }
+                            }
+                        }
+                    });
+                }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let b = egui::Button::new(RichText::new("🔍  Scan drives").color(Color32::BLACK).strong())
+                    let b = egui::Button::new(RichText::new("🔍  Scan folders").color(Color32::BLACK).strong())
                         .fill(NAV_ACTIVE)
                         .min_size(egui::vec2(130.0, 30.0));
                     if ui.add_enabled(idle, b).on_hover_text("Dry-Run: nothing is changed").clicked() {
@@ -1169,7 +1182,7 @@ impl App {
     }
 
     fn drives_view(&mut self, ui: &mut Ui) {
-        section_title(ui, "Drives, folders & sync");
+        section_title(ui, "Media folders & sync");
         ui.label(
             RichText::new("Library entries are matched to video files on these drives by title, season/episode or year, file name and size. Sonarr/Radarr relinks update the series/movie folder and root folder; Plex/Jellyfin relinks repoint the library folder. Every changed library is rescanned afterwards.")
                 .color(TEXT_DIM),
@@ -1197,12 +1210,13 @@ impl App {
         }
         ui.add_space(6.0);
         let drives: Vec<DriveInfo> = if self.drives_info.is_empty() {
-            self.cfg
-                .drives
+            self.media_folders()
                 .iter()
-                .map(|d| DriveInfo {
-                    path: d.clone(),
-                    online: std::path::Path::new(d).exists(),
+                .filter(|f| f.enabled)
+                .map(|f| DriveInfo {
+                    path: f.path.clone(),
+                    kind: Some(f.kind),
+                    online: std::path::Path::new(&f.path).exists(),
                     ..Default::default()
                 })
                 .collect()
@@ -1211,14 +1225,19 @@ impl App {
         };
         if drives.is_empty() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("No drives selected.").color(DUP));
-                if ui.button("Choose drives or folders in Settings").clicked() {
+                ui.label(RichText::new("No TV or Movies folders yet.").color(DUP));
+                if ui.button("Set up TV & Movies folders in Settings").clicked() {
                     self.view = View::Settings;
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            for d in &drives {
+        // Fixed-width cards laid out in rows so the page never grows sideways.
+        let card_inner = 190.0_f32;
+        let card_w = card_inner + 24.0 + 2.0 + 8.0;
+        let cols = ((ui.available_width() + 8.0) / card_w).floor().max(1.0) as usize;
+        for chunk in drives.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                for d in chunk {
                 Frame::new()
                     .fill(CARD)
                     .stroke(Stroke::new(
@@ -1232,15 +1251,20 @@ impl App {
                     .corner_radius(4)
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.set_width(200.0);
+                        ui.set_width(card_inner);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(if is_whole_drive(&d.path) { "🖴" } else { "🗁" }).size(22.0).color(if d.online {
+                            ui.label(RichText::new("🗁").size(22.0).color(if d.online {
                                 OK
                             } else {
                                 MISSING
                             }));
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&d.path).strong().color(WHITE));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&d.path).strong().color(WHITE));
+                                    if let Some(k) = d.kind {
+                                        badge(ui, k.short(), if k == MediaKind::Tv { SONARR } else { RADARR }, k == MediaKind::Movies);
+                                    }
+                                });
                                 if d.online {
                                     ui.label(
                                         RichText::new(format!(
@@ -1260,8 +1284,10 @@ impl App {
                             });
                         });
                     });
-            }
-        });
+                }
+            });
+            ui.add_space(4.0);
+        }
         ui.add_space(8.0);
         self.rows_table(ui, "drives", |r| {
             r.status == Status::Relink
@@ -1482,7 +1508,7 @@ impl App {
                     if outside > 0 {
                         ui.label(
                             RichText::new(format!(
-                                "🛡 {outside} extra {} outside your scan folders — left alone (Settings > Drives & folders).",
+                                "🛡 {outside} extra {} outside your TV / Movies folders — left alone (Settings > Media folders).",
                                 if outside == 1 { "copy is" } else { "copies are" }
                             ))
                             .size(12.0)
@@ -1936,108 +1962,116 @@ impl App {
         }
     }
 
-    /// "Drives & folders to scan": whole drives or folders on them.
+    /// "Media folders": TV folders (Sonarr) and Movies folders (Radarr), found on every
+    /// drive at startup or added by hand. Plex and Jellyfin look at both.
     fn folders_card(&mut self, ui: &mut Ui) {
+        let mut remove: Option<usize> = None;
+        let mut add: Option<String> = None;
+        let mut search = false;
+        let mut unhide = false;
+        let searching = self.folders_searching;
+        let hidden = self.cfg.ignored_folders.len();
+        let demo = self.demo;
         card(ui, |ui| {
-            ui.set_width(ui.available_width().min(820.0));
+            ui.set_width(ui.available_width().min(860.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Media folders").strong().color(WHITE));
+                badge(ui, "TV = Sonarr", SONARR, false);
+                badge(ui, "Movies = Radarr", RADARR, true);
+                badge(ui, "Plex & Jellyfin: both", Color32::from_rgb(0x4a, 0x3a, 0x5a), false);
+            });
             ui.label(
-                RichText::new("Drives & folders to scan")
-                    .strong()
-                    .color(WHITE),
-            );
-            ui.label(
-                RichText::new("Add a whole drive (D:\\) or just a folder on it (E:\\Media\\TV). Only these locations are scanned for library linking, relinking and duplicate sorting.")
+                RichText::new("SortCraft searches every drive for folders named TV and Movies when it starts. Only these folders are scanned, linked and sorted — never a whole drive. Switch any folder off, change what it holds, or remove it.")
                     .size(12.0)
                     .color(TEXT_DIM),
             );
             ui.add_space(4.0);
-            let mut remove = None;
-            let mut change: Option<usize> = None;
-            if self.cfg.drives.is_empty() {
-                ui.label(RichText::new("Nothing selected yet.").color(DUP));
+            let list = self.media_folders_mut();
+            if list.is_empty() {
+                ui.label(RichText::new(if searching { "Searching the drives…" } else { "No TV or Movies folders yet — search the drives or add one." }).color(DUP));
             }
-            egui::Grid::new("scan_folders").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
-                for (i, d) in self.cfg.drives.iter().enumerate() {
-                    let online = std::path::Path::new(d).exists();
-                    let whole = is_whole_drive(d);
-                    ui.label(RichText::new(if whole { "🖴" } else { "🗁" }).size(16.0).color(if online { OK } else { MISSING }));
-                    ui.label(RichText::new(d).monospace().color(WHITE));
+            egui::Grid::new("media_folders").num_columns(5).spacing([10.0, 5.0]).striped(true).show(ui, |ui| {
+                for (i, f) in list.iter_mut().enumerate() {
+                    let online = demo && !f.path.starts_with("G:") || std::path::Path::new(&f.path).exists();
+                    ui.checkbox(&mut f.enabled, "").on_hover_text("Scan this folder");
+                    let col = if f.kind == MediaKind::Tv { SONARR } else { RADARR };
+                    egui::ComboBox::from_id_salt(("mf_kind", i))
+                        .width(150.0)
+                        .selected_text(RichText::new(f.kind.label()).color(if f.enabled { col } else { TEXT_DIM }))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut f.kind, MediaKind::Tv, RichText::new(MediaKind::Tv.label()).color(SONARR));
+                            ui.selectable_value(&mut f.kind, MediaKind::Movies, RichText::new(MediaKind::Movies.label()).color(RADARR));
+                        });
+                    ui.label(RichText::new(&f.path).monospace().color(if f.enabled { WHITE } else { TEXT_DIM }));
                     ui.horizontal(|ui| {
-                        badge(ui, if whole { "Whole drive" } else { "Folder" }, Color32::from_rgb(0x3a, 0x3a, 0x3a), false);
+                        if f.auto {
+                            badge(ui, "Auto-found", Color32::from_rgb(0x2e, 0x4a, 0x3a), false);
+                        } else {
+                            badge(ui, "Added by you", Color32::from_rgb(0x2e, 0x3a, 0x4a), false);
+                        }
                         if !online {
-                            badge(ui, if whole { "offline" } else { "not found" }, MISSING, false);
+                            badge(ui, "not found", MISSING, false);
                         }
                     });
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Change…").on_hover_text("Pick a different drive or folder").clicked() {
-                            change = Some(i);
-                        }
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(i);
-                        }
-                    });
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
                     ui.end_row();
                 }
             });
-            let mut add: Option<String> = None;
-            if let Some(i) = remove {
-                let d = self.cfg.drives.remove(i);
-                self.log(Level::Info, format!("Removed {} from the scan list.", folder_label(&d)));
-            }
-            if let Some(i) = change {
-                let start = self.cfg.drives[i].clone();
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_title("Choose a drive or folder to scan")
-                    .set_directory(&start)
-                    .pick_folder()
-                {
-                    self.cfg.drives.remove(i);
-                    add = Some(p.to_string_lossy().into());
-                }
-            }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                let label = if searching { "Searching drives…" } else { "🔍  Search all drives for TV & Movies" };
+                if ui
+                    .add_enabled(!searching, egui::Button::new(RichText::new(label).color(Color32::BLACK)).fill(NAV_ACTIVE))
+                    .on_hover_text("Look for folders named TV, TV Shows or Movies on every local, USB and network drive")
+                    .clicked()
+                {
+                    search = true;
+                }
+                if searching {
+                    ui.add(egui::Spinner::new().size(14.0));
+                }
+                if ui.button("🗁  Add a folder…").on_hover_text("Pick any folder; TV or Movies is guessed from its name and can be changed").clicked() {
+                    let mut p = String::new();
+                    Self::browse_folder(&mut p, "Choose a TV or Movies folder");
+                    if !p.is_empty() {
+                        add = Some(p);
+                    }
+                }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_drive)
-                        .hint_text(r"D:\  or  E:\Media\TV")
-                        .desired_width(220.0),
+                        .hint_text(r"or type E:\Media\TV")
+                        .desired_width(200.0),
                 );
                 if ui.button("Add").clicked() && !self.new_drive.trim().is_empty() {
                     add = Some(self.new_drive.trim().to_string());
                     self.new_drive.clear();
                 }
-                if ui
-                    .add(egui::Button::new(RichText::new("🗁  Choose folder…").color(Color32::BLACK)).fill(NAV_ACTIVE))
-                    .on_hover_text("Pick a folder on any drive — or the drive itself")
-                    .clicked()
-                {
-                    let mut p = String::new();
-                    Self::browse_folder(&mut p, "Choose a drive or folder to scan");
-                    if !p.is_empty() {
-                        add = Some(p);
-                    }
-                }
-                ui.label(RichText::new("Whole drive:").color(TEXT_DIM));
-                for l in b'D'..=b'Z' {
-                    let d = format!("{}:\\", l as char);
-                    if !self.cfg.drives.contains(&d)
-                        && std::path::Path::new(&d).exists()
-                        && ui.small_button(&d).clicked()
-                    {
-                        add = Some(d);
-                    }
+                if hidden > 0 && ui.small_button(format!("Show {hidden} removed folder(s) again")).clicked() {
+                    unhide = true;
                 }
             });
-            if let Some(p) = add {
-                self.add_folder(&p);
-            }
-            ui.add_space(4.0);
+            ui.add_space(2.0);
+            ui.checkbox(&mut self.cfg.auto_find_folders, "Search all drives for TV & Movies folders when SortCraft starts");
             ui.checkbox(
                 &mut self.cfg.only_inside_folders,
-                "Only move or delete files inside these drives / folders (recommended)",
+                "Only move or delete files inside these folders (recommended)",
             )
-            .on_hover_text("Duplicate copies found outside the list (for example in the library's old path) are shown but never quarantined or deleted.");
+            .on_hover_text("Duplicate copies found outside the list (for example in a Downloads folder) are shown but never quarantined or deleted.");
         });
+        if let Some(i) = remove {
+            self.remove_folder(i);
+        }
+        if let Some(p) = add {
+            self.add_folder(&p);
+        }
+        if unhide {
+            self.cfg.ignored_folders.clear();
+            self.start_folder_search();
+        } else if search {
+            self.start_folder_search();
+        }
     }
 
     fn browse_folder(target: &mut String, title: &str) {

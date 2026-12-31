@@ -3,6 +3,7 @@
 mod app;
 mod arr;
 mod demo;
+mod folders;
 mod hat;
 mod media;
 mod launch;

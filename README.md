@@ -90,22 +90,35 @@ before anything is changed. Plex/Jellyfin files are matched to the scanned drive
 (with size as a tie-breaker). Copies that Sonarr/Radarr already track are cleaned up through those
 rows, so the same file is never handled twice.
 
-### Scan a folder, not just a whole drive
+### TV and Movies folders (found automatically)
 
-In **Settings → Drives & folders to scan** (at the top of Settings), or with **+ Add folder…** on
-the Dashboard, you can add either a whole drive (`D:\`) or just a folder on it (`E:\Media\TV`).
-Use **Choose folder…** to pick one, type a path, or click a drive letter to add the whole drive.
-Each entry can be changed or removed later.
+SortCraft never scans a whole drive. When it starts, it searches every local, USB and mapped
+network drive (up to four folders deep, two for network drives) for folders named **TV**
+(also *TV Shows*, *TVShows*, *TV Series*) and **Movies**. It skips system folders like Windows
+and Program Files, and SortCraft's own data folder.
 
-- Only these locations are scanned. Library linking (relinks), Plex/Jellyfin folder repointing and
-  duplicate sorting only use files found there.
-- Overlapping entries are merged. Adding `E:\Media` replaces `E:\Media\TV` and
-  `E:\Media\Movies`, and a folder that is already covered is not added twice.
-- **Only move or delete files inside these drives / folders** (on by default) keeps duplicate
-  clean-up from ever touching a copy outside the list. Such copies are still shown, and the
-  Duplicates page says how many are being left alone.
-- An offline drive or a folder that was moved or renamed is reported by name, and the entries on
-  it are listed as Missing.
+| Folder | Used by |
+| --- | --- |
+| **TV** | Sonarr (episodes are only matched to files in TV folders) |
+| **Movies** | Radarr (movies are only matched to files in Movies folders) |
+| both | Plex and Jellyfin look at TV and Movies folders |
+
+Each folder is listed separately in **Settings → Media folders** (at the top of Settings) and on
+the Dashboard under *TV = Sonarr* and *Movies = Radarr*. For each folder you can:
+
+- switch it on or off;
+- change whether it holds TV or Movies;
+- see whether it was **Auto-found** or **Added by you**, and whether it can be found right now;
+- remove it. A removed auto-found folder is not added back by the next search, and
+  **Show removed folders again** brings them back.
+
+**Search all drives for TV & Movies** runs the search again at any time. **Add a folder…** (or a
+typed path) adds any other folder, for example `F:\Backup TV`; TV or Movies is guessed from the
+name and can be changed. Whole drives are refused, so choose the TV or Movies folder on that
+drive instead. **Only move or delete files inside these folders** (on by default) keeps duplicate
+clean-up from ever touching a copy outside the list, such as one in a Downloads folder. Lists of
+drives / folders from 1.5 and older are moved over automatically: folders whose name says TV or
+Movies keep that role, and whole drives are replaced by the folders the search finds on them.
 
 ### Dry-Run switch and automatic database backup
 

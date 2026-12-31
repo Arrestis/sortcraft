@@ -180,6 +180,8 @@ fn res_from_quality(q: &str) -> i32 {
 
 struct DiskFile {
     path: String,
+    /// TV or Movies folder the file was found in.
+    kind: MediaKind,
     size: u64,
     se: Option<(i32, i32)>,
     series_cands: Vec<String>,
@@ -203,7 +205,7 @@ fn title_years(stem: &str) -> Vec<(String, i32)> {
     out
 }
 
-fn analyse(path: &Path, size: u64) -> DiskFile {
+fn analyse(path: &Path, size: u64, kind: MediaKind) -> DiskFile {
     let ps = path.to_string_lossy().to_string();
     let file = path
         .file_name()
@@ -244,6 +246,7 @@ fn analyse(path: &Path, size: u64) -> DiskFile {
     let quality = quality_from_name(&file);
     DiskFile {
         path: ps,
+        kind,
         size,
         se: se.map(|(s, e, _)| (s, e)),
         series_cands,
@@ -259,25 +262,20 @@ fn walk_drives(cfg: &Config, tx: &Tx) -> (Vec<DiskFile>, Vec<DriveInfo>, Vec<(Le
     let mut infos = vec![];
     let mut banners = vec![];
     let q = pkey(&cfg.quarantine_dir);
-    // Overlapping entries (a drive and a folder on it) are scanned once.
-    let mut folders: Vec<String> = vec![];
-    for d in &cfg.drives {
-        let _ = add_scan_folder(&mut folders, d);
-    }
+    // Only the enabled TV / Movies folders are scanned.
+    let folders: Vec<MediaFolder> = cfg.media_folders.iter().filter(|f| f.enabled).cloned().collect();
     let total = folders.len().max(1);
-    for (di, d) in folders.iter().enumerate() {
-        let what = folder_label(d);
+    for (di, mf) in folders.iter().enumerate() {
+        let d = &mf.path;
+        let what = format!("{} folder {d}", mf.kind.short());
         let mut info = DriveInfo {
             path: d.clone(),
+            kind: Some(mf.kind),
             ..Default::default()
         };
         let root = Path::new(d);
         if !root.exists() {
-            info.error = Some(if is_whole_drive(d) {
-                "Drive is offline / not found".into()
-            } else {
-                "Folder not found (drive offline, or folder moved/renamed)".into()
-            });
+            info.error = Some("Folder not found (drive offline, or folder moved/renamed)".into());
             tx.log(Level::Error, format!("{what} is offline or not found — skipped"));
             banners.push((
                 Level::Warn,
@@ -321,7 +319,7 @@ fn walk_drives(cfg: &Config, tx: &Tx) -> (Vec<DiskFile>, Vec<DriveInfo>, Vec<(Le
                     }
                     info.files += 1;
                     info.bytes += size;
-                    files.push(analyse(e.path(), size));
+                    files.push(analyse(e.path(), size, mf.kind));
                     if info.files % 250 == 0 {
                         tx.send(Msg::Progress(
                             0.35 + 0.4 * (di as f32 / total as f32),
@@ -780,11 +778,18 @@ pub fn run(cfg: Config, sel: [bool; 4], tx: Tx) -> Result<ScanOutput, String> {
     }
 
     // ---- 2. Drives
-    if cfg.drives.is_empty() {
+    if cfg.folders_of(None).is_empty() {
         banners.push((
             Level::Warn,
-            "No drives or folders selected — add a whole drive or a folder in Settings (or on the Dashboard) to find relocated files.".into(),
+            "No TV or Movies folders yet — use Settings > Media folders to search the drives or add one.".into(),
         ));
+    } else {
+        if use_s && cfg.folders_of(Some(MediaKind::Tv)).is_empty() {
+            banners.push((Level::Warn, "Sonarr is selected but there is no TV folder to look in.".into()));
+        }
+        if use_r && cfg.folders_of(Some(MediaKind::Movies)).is_empty() {
+            banners.push((Level::Warn, "Radarr is selected but there is no Movies folder to look in.".into()));
+        }
     }
     tx.send(Msg::Progress(0.35, "Scanning drives…".into()));
     let (disk, drives, dbanners) = walk_drives(&cfg, &tx);
@@ -801,14 +806,17 @@ pub fn run(cfg: Config, sel: [bool; 4], tx: Tx) -> Result<ScanOutput, String> {
     let mut ep_index: HashMap<(String, i32, i32), Vec<usize>> = HashMap::new();
     let mut mv_index: HashMap<(String, i32), Vec<usize>> = HashMap::new();
     for (i, f) in disk.iter().enumerate() {
-        if let Some((s, e)) = f.se {
-            let mut seen = HashSet::new();
-            for c in &f.series_cands {
-                if series_norms.contains(c) && seen.insert(c.clone()) {
-                    ep_index.entry((c.clone(), s, e)).or_default().push(i);
+        // TV folders feed Sonarr, Movies folders feed Radarr.
+        if f.kind == MediaKind::Tv {
+            if let Some((s, e)) = f.se {
+                let mut seen = HashSet::new();
+                for c in &f.series_cands {
+                    if series_norms.contains(c) && seen.insert(c.clone()) {
+                        ep_index.entry((c.clone(), s, e)).or_default().push(i);
+                    }
                 }
             }
-        } else {
+        } else if f.se.is_none() {
             let mut seen = HashSet::new();
             for k in &f.movie_keys {
                 if seen.insert(k.clone()) {
@@ -1277,8 +1285,10 @@ mod tests {
                 r"E:\TV\Harbor Lights (2020)\Season 01\Harbor.Lights.S01E02.1080p.WEB-DL.mkv",
             ),
             5,
+            MediaKind::Tv,
         );
         assert!(f.series_cands.contains(&"harbor lights".to_string()));
+        assert_eq!(f.kind, MediaKind::Tv);
         assert_eq!(
             series_folder(
                 r"E:\TV\Harbor Lights\Season 01\x.S01E01.mkv",

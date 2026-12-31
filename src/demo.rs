@@ -322,44 +322,58 @@ pub fn rows() -> Vec<Row> {
     v
 }
 
-pub fn drives() -> Vec<DriveInfo> {
-    vec![
-        DriveInfo {
-            path: r"D:\".into(),
-            online: true,
-            files: 1284,
-            bytes: 3_120_000_000_000,
-            error: None,
-        },
-        DriveInfo {
-            path: r"E:\TV".into(),
-            online: true,
-            files: 1402,
-            bytes: 3_910_000_000_000,
-            error: None,
-        },
-        DriveInfo {
-            path: r"E:\Movies".into(),
-            online: true,
-            files: 908,
-            bytes: 3_570_000_000_000,
-            error: None,
-        },
-        DriveInfo {
-            path: r"F:\".into(),
-            online: true,
-            files: 941,
-            bytes: 2_050_000_000_000,
-            error: Some("3 folders could not be read".into()),
-        },
-        DriveInfo {
-            path: r"G:\".into(),
-            online: false,
-            files: 0,
-            bytes: 0,
-            error: Some("Drive or folder is offline / not found".into()),
-        },
+/// Sample TV / Movies folders: most found by the startup search, two added by hand.
+pub fn folders() -> Vec<MediaFolder> {
+    use MediaKind::*;
+    [
+        (r"D:\TV", Tv, true),
+        (r"D:\Movies", Movies, true),
+        (r"E:\TV", Tv, true),
+        (r"E:\Movies", Movies, true),
+        (r"F:\Movies", Movies, true),
+        (r"F:\Backup TV", Tv, false),
+        (r"F:\Old Movies", Movies, false),
+        (r"G:\TV", Tv, true),
+        (r"G:\Movies", Movies, true),
     ]
+    .into_iter()
+    .map(|(p, kind, auto)| MediaFolder { path: p.into(), kind, auto, enabled: true })
+    .collect()
+}
+
+pub fn drives() -> Vec<DriveInfo> {
+    let stats: [(usize, u64); 9] = [
+        (1102, 2_480_000_000_000),
+        (182, 640_000_000_000),
+        (1402, 3_910_000_000_000),
+        (908, 3_570_000_000_000),
+        (611, 1_710_000_000_000),
+        (288, 260_000_000_000),
+        (42, 80_000_000_000),
+        (0, 0),
+        (0, 0),
+    ];
+    folders()
+        .into_iter()
+        .zip(stats)
+        .map(|(f, (files, bytes))| {
+            let offline = f.path.starts_with("G:");
+            DriveInfo {
+                kind: Some(f.kind),
+                online: !offline,
+                files,
+                bytes,
+                error: if offline {
+                    Some("Folder not found (drive offline, or folder moved/renamed)".into())
+                } else if f.path == r"F:\Movies" {
+                    Some("3 folders could not be read".into())
+                } else {
+                    None
+                },
+                path: f.path,
+            }
+        })
+        .collect()
 }
 
 pub fn counts() -> LibCounts {

@@ -368,7 +368,15 @@ pub struct Config {
     pub jellyfin_url: String,
     pub jellyfin_key: String,
     pub jellyfin_db: String,
+    /// Older versions: drives / folders to scan. Moved into `media_folders` on load.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<String>,
+    /// TV and Movies folders to scan (TV -> Sonarr, Movies -> Radarr, Plex/Jellyfin both).
+    pub media_folders: Vec<MediaFolder>,
+    /// Auto-found folders the user removed; they are not added back by the search.
+    pub ignored_folders: Vec<String>,
+    /// Search every drive for TV / Movies folders when SortCraft starts.
+    pub auto_find_folders: bool,
     pub quarantine_dir: String,
     pub backup_dir: String,
     pub backup_fresh_minutes: i64,
@@ -413,6 +421,9 @@ impl Default for Config {
             jellyfin_key: String::new(),
             jellyfin_db: r"C:\ProgramData\Jellyfin\Server\data\library.db".into(),
             drives: vec![],
+            media_folders: vec![],
+            ignored_folders: vec![],
+            auto_find_folders: true,
             quarantine_dir: base.join("Quarantine").to_string_lossy().into(),
             backup_dir: base.join("Backups").to_string_lossy().into(),
             backup_fresh_minutes: 120,
@@ -467,7 +478,34 @@ impl Config {
             }
         }
         cfg.fix_storage(false);
+        cfg.migrate_drives();
         cfg
+    }
+
+    /// Settings from 1.5 and older listed whole drives / folders. Folders whose name says
+    /// TV or Movies are kept with that role; whole drives are dropped (the startup search
+    /// finds the TV and Movies folders on them).
+    pub fn migrate_drives(&mut self) {
+        for d in std::mem::take(&mut self.drives) {
+            if is_whole_drive(&d) {
+                continue;
+            }
+            let name = std::path::Path::new(&d)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let kind = MediaKind::from_folder_name(&name).unwrap_or_else(|| MediaKind::guess_loose(&d));
+            let _ = add_media_folder(&mut self.media_folders, &d, kind, false);
+        }
+    }
+
+    /// Enabled media folders of one kind (None = all).
+    pub fn folders_of(&self, kind: Option<MediaKind>) -> Vec<String> {
+        self.media_folders
+            .iter()
+            .filter(|f| f.enabled && kind.map(|k| k == f.kind).unwrap_or(true))
+            .map(|f| f.path.clone())
+            .collect()
     }
 
     /// Makes sure no data folder is a drive root, and (in auto mode) that the data
@@ -611,6 +649,8 @@ pub struct BackupRecord {
 
 #[derive(Clone, Debug, Default)]
 pub struct DriveInfo {
+    /// TV or Movies folder this entry is.
+    pub kind: Option<MediaKind>,
     pub path: String,
     pub online: bool,
     pub files: usize,
@@ -649,6 +689,8 @@ pub enum Msg {
     /// Automatic backup made when Dry-Run was switched off. The number is the arming
     /// generation it belongs to; a stale generation must never arm live mode.
     AutoBackupDone(u64, Vec<BackupRecord>),
+    /// Startup / manual search for TV and Movies folders: (found folders, drives searched).
+    FoldersFound(Vec<(String, MediaKind)>, Vec<String>),
     ApplyRow(usize, Result<String, String>),
     DeleteDone {
         deleted: usize,
@@ -724,37 +766,88 @@ pub fn is_whole_drive(p: &str) -> bool {
     n.len() == 3 && n.ends_with(":\\")
 }
 
-/// "Drive D:\\" or "Folder E:\Media" for messages.
-pub fn folder_label(p: &str) -> String {
-    if is_whole_drive(p) {
-        format!("Drive {p}")
-    } else {
-        format!("Folder {p}")
+/// What a media folder holds. TV feeds Sonarr, Movies feeds Radarr; Plex and Jellyfin
+/// look at both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Hash)]
+pub enum MediaKind {
+    Tv,
+    Movies,
+}
+impl MediaKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            MediaKind::Tv => "TV = Sonarr",
+            MediaKind::Movies => "Movies = Radarr",
+        }
+    }
+    pub fn short(&self) -> &'static str {
+        match self {
+            MediaKind::Tv => "TV",
+            MediaKind::Movies => "Movies",
+        }
+    }
+    /// Exact folder names the startup search looks for.
+    pub fn from_folder_name(name: &str) -> Option<MediaKind> {
+        match name.trim().to_lowercase().as_str() {
+            "tv" | "tv shows" | "tvshows" | "tv series" => Some(MediaKind::Tv),
+            "movies" => Some(MediaKind::Movies),
+            _ => None,
+        }
+    }
+    /// Best guess for a folder picked by hand ("Backup TV" -> TV, "Old Movies" -> Movies).
+    pub fn guess_loose(path: &str) -> MediaKind {
+        let l = path.to_lowercase();
+        let name = l.rsplit(['\\', '/']).next().unwrap_or(&l).to_string();
+        let tvish = |s: &str| s.contains("tv") || s.contains("show") || s.contains("series") || s.contains("anime");
+        if name.contains("movie") || name.contains("film") {
+            MediaKind::Movies
+        } else if tvish(&name) {
+            MediaKind::Tv
+        } else if l.contains("movie") || l.contains("film") {
+            MediaKind::Movies
+        } else {
+            MediaKind::Tv
+        }
     }
 }
 
-/// Add a drive or folder to the scan list. A folder already inside a listed entry is
-/// refused; listed folders inside the new entry are replaced by it.
-pub fn add_scan_folder(list: &mut Vec<String>, p: &str) -> Result<String, String> {
+/// One TV or Movies folder SortCraft scans.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MediaFolder {
+    pub path: String,
+    pub kind: MediaKind,
+    /// Found by the startup search (false = added by hand).
+    #[serde(default)]
+    pub auto: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Add a TV / Movies folder. Whole drives are refused (pick the TV or Movies folder on
+/// the drive instead), as are duplicates and folders inside another listed folder.
+pub fn add_media_folder(list: &mut Vec<MediaFolder>, p: &str, kind: MediaKind, auto: bool) -> Result<String, String> {
     let n = normalize_folder(p);
     if n.is_empty() {
-        return Err("type or choose a drive or folder first".into());
+        return Err("choose a folder first".into());
     }
-    if let Some(e) = list.iter().find(|e| path_under(&n, e)) {
-        return Err(if pkey(e) == pkey(&n) {
+    if is_whole_drive(&n) {
+        return Err(format!("{n} is a whole drive — choose its TV or Movies folder instead"));
+    }
+    if let Some(e) = list.iter().find(|e| path_under(&n, &e.path)) {
+        return Err(if pkey(&e.path) == pkey(&n) {
             format!("{n} is already in the list")
         } else {
-            format!("{n} is already covered by {e}")
+            format!("{n} is inside {} which is already listed", e.path)
         });
     }
-    let inner: Vec<String> = list.iter().filter(|e| path_under(e, &n)).cloned().collect();
-    list.retain(|e| !path_under(e, &n));
-    list.push(n.clone());
-    Ok(if inner.is_empty() {
-        format!("Added {}", folder_label(&n))
-    } else {
-        format!("Added {} (replaces {})", folder_label(&n), inner.join(", "))
-    })
+    if let Some(e) = list.iter().find(|e| path_under(&e.path, &n)) {
+        return Err(format!("{} is already listed inside {n} — remove it first to use the parent folder", e.path));
+    }
+    list.push(MediaFolder { path: n.clone(), kind, auto, enabled: true });
+    Ok(format!("Added {n} ({})", kind.label()))
 }
 
 /// Is `path` inside any of the scan folders?
@@ -1162,25 +1255,48 @@ mod dup_mode_tests {
 mod folder_tests {
     use super::*;
     #[test]
-    fn folders_are_normalised_and_merged() {
-        assert_eq!(normalize_folder("e:"), r"E:\");
-        assert_eq!(normalize_folder(r"e:\Media\"), r"E:\Media");
+    fn folder_paths_are_normalised() {
+        assert_eq!(normalize_folder("e:"), "E:\\");
+        assert_eq!(normalize_folder("e:/Media/"), "E:\\Media");
         assert!(is_whole_drive("d:"));
-        assert!(!is_whole_drive(r"D:\TV"));
+        assert!(!is_whole_drive("D:/TV"));
+        let l = vec!["E:\\Media".to_string()];
+        assert!(in_folders("E:/Media/TV/ep.mkv", &l));
+        assert!(!in_folders("E:/Downloads/ep.mkv", &l));
+    }
+}
+
+#[cfg(test)]
+mod media_folder_tests {
+    use super::*;
+    #[test]
+    fn media_folders_have_roles_and_refuse_whole_drives() {
+        assert_eq!(MediaKind::from_folder_name("TV"), Some(MediaKind::Tv));
+        assert_eq!(MediaKind::from_folder_name("movies"), Some(MediaKind::Movies));
+        assert_eq!(MediaKind::from_folder_name("Downloads"), None);
+        assert_eq!(MediaKind::guess_loose("F:/Old Movies"), MediaKind::Movies);
+        assert_eq!(MediaKind::guess_loose("F:/Backup TV"), MediaKind::Tv);
         let mut l = vec![];
-        assert!(add_scan_folder(&mut l, r"E:\Media\TV").is_ok());
-        assert!(add_scan_folder(&mut l, r"E:\Media\Movies").is_ok());
-        // a folder inside an existing one is refused
-        assert!(add_scan_folder(&mut l, r"E:\Media\TV\Show").is_err());
-        assert!(add_scan_folder(&mut l, r"e:\media\tv").is_err());
-        // the parent replaces both children
-        let msg = add_scan_folder(&mut l, r"E:\Media").unwrap();
-        assert!(msg.contains("replaces"));
-        assert_eq!(l, vec![r"E:\Media".to_string()]);
-        assert!(in_folders(r"E:\Media\TV\ep.mkv", &l));
-        assert!(!in_folders(r"E:\Downloads\ep.mkv", &l));
-        // the whole drive replaces the folder
-        add_scan_folder(&mut l, "E:").unwrap();
-        assert_eq!(l, vec![r"E:\".to_string()]);
+        assert!(add_media_folder(&mut l, "E:", MediaKind::Tv, false).is_err());
+        assert!(add_media_folder(&mut l, "E:/Media/TV", MediaKind::Tv, true).is_ok());
+        assert!(add_media_folder(&mut l, "e:/media/tv", MediaKind::Tv, true).is_err());
+        assert!(add_media_folder(&mut l, "E:/Media/TV/Show", MediaKind::Tv, false).is_err());
+        assert!(add_media_folder(&mut l, "E:/Media/Movies", MediaKind::Movies, true).is_ok());
+        let mut c = Config::default();
+        c.media_folders = l;
+        c.media_folders[1].enabled = false;
+        assert_eq!(c.folders_of(Some(MediaKind::Tv)).len(), 1);
+        assert_eq!(c.folders_of(Some(MediaKind::Movies)).len(), 0);
+        assert_eq!(c.folders_of(None).len(), 1);
+    }
+    #[test]
+    fn old_drive_lists_are_migrated() {
+        let mut c = Config::default();
+        c.drives = vec!["D:/".into(), "E:/Media/TV".into(), "F:/Old Movies".into()];
+        c.migrate_drives();
+        assert!(c.drives.is_empty());
+        assert_eq!(c.media_folders.len(), 2);
+        assert_eq!(c.media_folders[0].kind, MediaKind::Tv);
+        assert_eq!(c.media_folders[1].kind, MediaKind::Movies);
     }
 }
